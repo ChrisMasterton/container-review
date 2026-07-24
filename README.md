@@ -18,6 +18,7 @@ whether a listener appears to be Docker-backed or a host process.
 - Keeps log following off by default; when enabled, the selected container's log
   tail refreshes every 2 seconds.
 - Opens mapped HTTP ports in the browser when Docker reports host bindings.
+- Opens a new Ghostty shell at a selected Compose container's reported host working directory.
 - Stops only the selected container with `docker stop <container-id>` and verifies the stopped state.
 - Shows listening local TCP ports from the OS without actively scanning ports.
 - Labels listening ports as Docker-backed when they match a running container's published host port.
@@ -29,6 +30,7 @@ whether a listener appears to be Docker-backed or a host process.
 - Swift 6 toolchain.
 - Docker CLI available locally.
 - Optional: Colima, if you use Colima as the Docker backend.
+- Optional: Ghostty, for opening a shell from a container's Compose working directory.
 
 Container Review searches common Homebrew Docker and Colima paths first, then
 falls back to `env docker` and `env colima`. The Ports view uses `lsof` to ask

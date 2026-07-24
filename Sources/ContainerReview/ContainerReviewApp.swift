@@ -620,6 +620,18 @@ enum DockerRunner {
     }
 }
 
+enum GhosttyRunner {
+    static func open(workingDirectory: String) async throws {
+        _ = try await ToolRunner.run("/usr/bin/open", arguments: [
+            "-na",
+            "Ghostty.app",
+            "--args",
+            "--working-directory=\(workingDirectory)",
+            "--window-inherit-working-directory=false"
+        ])
+    }
+}
+
 enum PortRunner {
     static var lsof: String {
         ToolRunner.executable(named: "lsof", commonPaths: ToolRunner.commonLsofPaths)
@@ -664,6 +676,8 @@ final class ContainerStore: ObservableObject {
     @Published var isLoadingDetail = false
     @Published var isLoadingLogs = false
     @Published var isStopping = false
+    @Published var isOpeningGhostty = false
+    @Published var ghosttyError: String?
     @Published var isClosingPort = false
     @Published var portCloseCandidate: PortListenerSummary?
     @Published var hiddenNonRunningContainerCount: Int?
@@ -694,6 +708,15 @@ final class ContainerStore: ObservableObject {
 
     var selectedPort: PortListenerSummary? {
         portListeners.first { $0.id == selectedPortID }
+    }
+
+    var selectedWorkingDirectoryURL: URL? {
+        guard let path = WorkingDirectoryPath.normalized(from: detail?.workingDirectory) else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return nil
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
     }
 
     var filteredContainers: [ContainerSummary] {
@@ -870,6 +893,23 @@ final class ContainerStore: ObservableObject {
     func openSelectedPort() {
         guard let url = selectedPort?.url else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    func openSelectedWorkingDirectoryInGhostty() {
+        guard let directoryURL = selectedWorkingDirectoryURL, !isOpeningGhostty else { return }
+        isOpeningGhostty = true
+        statusText = "Opening \(directoryURL.path) in Ghostty..."
+
+        Task {
+            defer { isOpeningGhostty = false }
+            do {
+                try await GhosttyRunner.open(workingDirectory: directoryURL.path)
+                statusText = "Opened \(directoryURL.path) in Ghostty"
+            } catch {
+                ghosttyError = error.localizedDescription
+                statusText = "Could not open Ghostty"
+            }
+        }
     }
 
     func copySelectedID() {
@@ -1159,6 +1199,13 @@ struct ContentView: View {
         )
     }
 
+    private var ghosttyErrorPresented: Binding<Bool> {
+        Binding(
+            get: { store.ghosttyError != nil },
+            set: { if !$0 { store.ghosttyError = nil } }
+        )
+    }
+
     var body: some View {
         NavigationSplitView {
             VStack(spacing: 0) {
@@ -1256,6 +1303,13 @@ struct ContentView: View {
             }
         } message: {
             Text(store.closePortConfirmationMessage)
+        }
+        .alert("Couldn’t Open Ghostty", isPresented: ghosttyErrorPresented) {
+            Button("OK", role: .cancel) {
+                store.ghosttyError = nil
+            }
+        } message: {
+            Text(store.ghosttyError ?? "Ghostty could not be opened.")
         }
         .onAppear {
             store.startAutoRefresh()
@@ -1633,27 +1687,60 @@ struct DetailHeader: View {
                 Spacer()
             }
 
-            HStack(spacing: 10) {
-                Button { store.copySelectedID() } label: {
-                    Label("Copy ID", systemImage: "doc.on.doc")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    primaryActions
+                    secondaryActions
                 }
 
-                Button { store.openFirstPort() } label: {
-                    Label("Open Port", systemImage: "arrow.up.forward.square")
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        primaryActions
+                    }
+                    HStack(spacing: 10) {
+                        secondaryActions
+                    }
                 }
-                .disabled(store.detail?.ports.compactMap(\.url).isEmpty ?? true)
-
-                Button { store.refreshSelectedDetailIfNeeded(force: true) } label: {
-                    Label("Refresh Details", systemImage: "arrow.clockwise")
-                }
-
-                Button(role: .destructive) { store.stopSelected() } label: {
-                    Label("Stop Container", systemImage: "stop.circle")
-                }
-                .disabled(store.isStopping || !container.isRunning)
             }
             .controlSize(.regular)
         }
+    }
+
+    @ViewBuilder
+    private var primaryActions: some View {
+        Button { store.copySelectedID() } label: {
+            Label("Copy ID", systemImage: "doc.on.doc")
+        }
+
+        Button { store.openFirstPort() } label: {
+            Label("Open Port", systemImage: "arrow.up.forward.square")
+        }
+        .disabled(store.detail?.ports.compactMap(\.url).isEmpty ?? true)
+
+        Button { store.openSelectedWorkingDirectoryInGhostty() } label: {
+            Label("Open Shell", systemImage: "terminal")
+        }
+        .disabled(store.selectedWorkingDirectoryURL == nil || store.isOpeningGhostty)
+        .help(ghosttyButtonHelp)
+    }
+
+    @ViewBuilder
+    private var secondaryActions: some View {
+        Button { store.refreshSelectedDetailIfNeeded(force: true) } label: {
+            Label("Refresh Details", systemImage: "arrow.clockwise")
+        }
+
+        Button(role: .destructive) { store.stopSelected() } label: {
+            Label("Stop Container", systemImage: "stop.circle")
+        }
+        .disabled(store.isStopping || !container.isRunning)
+    }
+
+    private var ghosttyButtonHelp: String {
+        guard let path = store.selectedWorkingDirectoryURL?.path else {
+            return "This container does not report an available host working directory."
+        }
+        return "Open a new Ghostty shell at \(path)."
     }
 }
 
