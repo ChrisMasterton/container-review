@@ -30,11 +30,14 @@ whether a listener appears to be Docker-backed or a host process.
 - Swift 6 toolchain.
 - Docker CLI available locally.
 - Optional: Colima, if you use Colima as the Docker backend.
-- Optional: Ghostty, for opening a shell from a container's Compose working directory.
+- Optional: Ghostty 1.3 or newer, for opening a shell from a container's Compose working directory.
 
 Container Review searches common Homebrew Docker and Colima paths first, then
 falls back to `env docker` and `env colima`. The Ports view uses `lsof` to ask
 macOS for listening TCP sockets.
+
+Opening a Ghostty shell uses Ghostty's macOS Automation support. macOS may ask
+you to allow Container Review to control Ghostty the first time you use it.
 
 ## Run From Source
 

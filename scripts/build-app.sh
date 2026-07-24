@@ -59,6 +59,8 @@ cat > "${contents_dir}/Info.plist" <<PLIST
     <true/>
     <key>NSRemovableVolumesUsageDescription</key>
     <string>Container Review runs the local Docker CLI to list containers; Docker or Colima may need access to mounted paths used by your containers.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Container Review uses Ghostty automation to open a new shell at a selected container project's working directory.</string>
 </dict>
 </plist>
 PLIST

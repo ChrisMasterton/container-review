@@ -622,13 +622,10 @@ enum DockerRunner {
 
 enum GhosttyRunner {
     static func open(workingDirectory: String) async throws {
-        _ = try await ToolRunner.run("/usr/bin/open", arguments: [
-            "-na",
-            "Ghostty.app",
-            "--args",
-            "--working-directory=\(workingDirectory)",
-            "--window-inherit-working-directory=false"
-        ])
+        _ = try await ToolRunner.run(
+            "/usr/bin/osascript",
+            arguments: GhosttyLaunchCommand.arguments(workingDirectory: workingDirectory)
+        )
     }
 }
 
