@@ -26,7 +26,7 @@ import Testing
     )
 
     #expect(ports == [
-        DockerPublishedPort(hostAddress: "0.0.0.0", hostPort: 3000),
-        DockerPublishedPort(hostAddress: "::", hostPort: 3000)
+        DockerPublishedPort(hostAddress: "0.0.0.0", hostPort: 3000, containerPort: 3000, transportProtocol: "tcp"),
+        DockerPublishedPort(hostAddress: "::", hostPort: 3000, containerPort: 3000, transportProtocol: "tcp")
     ])
 }

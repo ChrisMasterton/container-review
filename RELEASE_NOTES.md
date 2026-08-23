@@ -4,6 +4,10 @@
 
 ### Added
 
+- Added a Project Cockpit that groups Compose services by project and working
+  directory, with aggregate health, endpoints, workspace actions, and lazy
+  per-service log tails.
+- Added a remembered primary app endpoint per project for one-click browser access.
 - Added a Ports view for listening local TCP ports, with Docker or host-process
   attribution and confirmation before closing a selected listener.
 - Added an Open Shell action that launches Ghostty in a selected Compose

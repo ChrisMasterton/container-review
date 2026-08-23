@@ -26,6 +26,10 @@ struct ContainerSummary: Identifiable, Equatable {
         labels["com.docker.compose.service"]
     }
 
+    var composeWorkingDirectory: String? {
+        labels["com.docker.compose.project.working_dir"]
+    }
+
     var projectServiceText: String {
         switch (composeProject, composeService) {
         case let (project?, service?):
@@ -49,6 +53,19 @@ struct ContainerSummary: Identifiable, Equatable {
 
     var isRunning: Bool {
         state.localizedCaseInsensitiveContains("running")
+    }
+
+    var projectSnapshot: ProjectContainerSnapshot {
+        ProjectContainerSnapshot(
+            containerID: id,
+            containerName: displayName,
+            projectName: composeProject,
+            serviceName: composeService,
+            workingDirectory: composeWorkingDirectory,
+            state: state,
+            status: status,
+            publishedPorts: DockerPublishedPortParser.parse(ports)
+        )
     }
 }
 
@@ -471,6 +488,7 @@ enum ContainerScope: String, CaseIterable, Identifiable {
 }
 
 enum ReviewMode: String, CaseIterable, Identifiable {
+    case projects
     case containers
     case ports
 
@@ -478,6 +496,7 @@ enum ReviewMode: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
+        case .projects: "Projects"
         case .containers: "Containers"
         case .ports: "Ports"
         }
@@ -485,6 +504,7 @@ enum ReviewMode: String, CaseIterable, Identifiable {
 
     var systemImage: String {
         switch self {
+        case .projects: "square.grid.2x2"
         case .containers: "shippingbox"
         case .ports: "network"
         }
@@ -656,9 +676,11 @@ enum PortRunner {
 
 @MainActor
 final class ContainerStore: ObservableObject {
-    @Published var mode: ReviewMode = .containers {
+    @Published var mode: ReviewMode = .projects {
         didSet { refreshActive() }
     }
+    @Published var projects: [ComposeProjectSnapshot] = []
+    @Published var selectedProjectID: ComposeProjectSnapshot.ID?
     @Published var containers: [ContainerSummary] = []
     @Published var selectedContainerID: ContainerSummary.ID?
     @Published var portListeners: [PortListenerSummary] = []
@@ -666,15 +688,20 @@ final class ContainerStore: ObservableObject {
     @Published var detail: ContainerDetail?
     @Published var logs = ""
     @Published var statusText = "Ready"
+    @Published var projectStatusText = "Ready"
     @Published var portStatusText = "Ready"
     @Published var dockerStatusText = "Checking Docker..."
     @Published var isRefreshing = false
+    @Published var isRefreshingProjects = false
     @Published var isRefreshingPorts = false
     @Published var isLoadingDetail = false
     @Published var isLoadingLogs = false
     @Published var isStopping = false
     @Published var isOpeningGhostty = false
     @Published var ghosttyError: String?
+    @Published var projectLogs: [String: String] = [:]
+    @Published var loadingProjectLogIDs: Set<String> = []
+    @Published private(set) var preferredProjectEndpointKeys: [String: String] = [:]
     @Published var isClosingPort = false
     @Published var portCloseCandidate: PortListenerSummary?
     @Published var hiddenNonRunningContainerCount: Int?
@@ -692,12 +719,26 @@ final class ContainerStore: ObservableObject {
         }
     }
     @Published var query = ""
+    @Published var projectQuery = ""
     @Published var portQuery = ""
 
     private var refreshTask: Task<Void, Never>?
     private var logFollowTask: Task<Void, Never>?
     private var lastDetailID: ContainerSummary.ID?
     private var isUpdatingScopeWithoutRefresh = false
+    private static let preferredProjectEndpointKeysKey = "preferredProjectEndpointKeys"
+
+    init() {
+        guard let data = UserDefaults.standard.data(forKey: Self.preferredProjectEndpointKeysKey),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return
+        }
+        preferredProjectEndpointKeys = decoded
+    }
+
+    var selectedProject: ComposeProjectSnapshot? {
+        projects.first { $0.id == selectedProjectID }
+    }
 
     var selectedContainer: ContainerSummary? {
         containers.first { $0.id == selectedContainerID }
@@ -705,6 +746,15 @@ final class ContainerStore: ObservableObject {
 
     var selectedPort: PortListenerSummary? {
         portListeners.first { $0.id == selectedPortID }
+    }
+
+    var selectedProjectWorkingDirectoryURL: URL? {
+        guard let path = WorkingDirectoryPath.normalized(from: selectedProject?.workingDirectory) else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return nil
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
     }
 
     var selectedWorkingDirectoryURL: URL? {
@@ -728,6 +778,27 @@ final class ContainerStore: ObservableObject {
                 container.status
             ].contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
         }
+    }
+
+    var filteredProjects: [ComposeProjectSnapshot] {
+        let trimmedQuery = projectQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else { return projects }
+        return projects.filter { project in
+            [project.name, project.workingDirectory ?? ""]
+                .contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
+                || project.containers.contains { container in
+                    [container.displayName, container.containerName, container.status]
+                        .contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
+                }
+        }
+    }
+
+    func preferredEndpoint(for project: ComposeProjectSnapshot) -> ComposeProjectEndpoint? {
+        if let preferredKey = preferredProjectEndpointKeys[project.id],
+           let endpoint = project.endpoints.first(where: { $0.preferenceKey == preferredKey }) {
+            return endpoint
+        }
+        return project.endpoints.count == 1 ? project.endpoints.first : nil
     }
 
     var filteredPortListeners: [PortListenerSummary] {
@@ -810,10 +881,18 @@ final class ContainerStore: ObservableObject {
 
     func refreshActive() {
         switch mode {
+        case .projects:
+            refreshProjects()
         case .containers:
             refresh()
         case .ports:
             refreshPorts()
+        }
+    }
+
+    func refreshProjects() {
+        Task {
+            await reloadProjects()
         }
     }
 
@@ -843,6 +922,10 @@ final class ContainerStore: ObservableObject {
         lastDetailID = nil
         followLogs = false
         refreshSelectedDetailIfNeeded(force: true)
+    }
+
+    func selectProject(_ id: ComposeProjectSnapshot.ID?) {
+        selectedProjectID = id
     }
 
     func selectPort(_ id: PortListenerSummary.ID?) {
@@ -887,6 +970,23 @@ final class ContainerStore: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    func setPreferredProjectEndpoint(_ endpoint: ComposeProjectEndpoint, for project: ComposeProjectSnapshot) {
+        preferredProjectEndpointKeys[project.id] = endpoint.preferenceKey
+        persistPreferredProjectEndpointKeys()
+        projectStatusText = "Using port \(endpoint.hostPort) as \(project.name)'s primary app endpoint"
+    }
+
+    func openSelectedProjectEndpoint() {
+        guard let project = selectedProject, let endpoint = preferredEndpoint(for: project) else { return }
+        openProjectEndpoint(endpoint, in: project)
+    }
+
+    func openProjectEndpoint(_ endpoint: ComposeProjectEndpoint, in project: ComposeProjectSnapshot) {
+        guard let url = endpoint.browserURL else { return }
+        NSWorkspace.shared.open(url)
+        projectStatusText = "Opened \(project.name) on port \(endpoint.hostPort)"
+    }
+
     func openSelectedPort() {
         guard let url = selectedPort?.url else { return }
         NSWorkspace.shared.open(url)
@@ -905,6 +1005,38 @@ final class ContainerStore: ObservableObject {
             } catch {
                 ghosttyError = error.localizedDescription
                 statusText = "Could not open Ghostty"
+            }
+        }
+    }
+
+    func openSelectedProjectWorkingDirectoryInGhostty() {
+        guard let directoryURL = selectedProjectWorkingDirectoryURL, !isOpeningGhostty else { return }
+        isOpeningGhostty = true
+        projectStatusText = "Opening \(directoryURL.path) in Ghostty..."
+
+        Task {
+            defer { isOpeningGhostty = false }
+            do {
+                try await GhosttyRunner.open(workingDirectory: directoryURL.path)
+                projectStatusText = "Opened \(directoryURL.path) in Ghostty"
+            } catch {
+                ghosttyError = error.localizedDescription
+                projectStatusText = "Could not open Ghostty"
+            }
+        }
+    }
+
+    func loadProjectLog(containerID: String, force: Bool = false) {
+        guard force || projectLogs[containerID] == nil else { return }
+        guard !loadingProjectLogIDs.contains(containerID) else { return }
+        loadingProjectLogIDs.insert(containerID)
+
+        Task {
+            defer { loadingProjectLogIDs.remove(containerID) }
+            do {
+                projectLogs[containerID] = try await DockerRunner.logs(id: containerID, tailLines: 100)
+            } catch {
+                projectLogs[containerID] = error.localizedDescription
             }
         }
     }
@@ -1024,6 +1156,39 @@ final class ContainerStore: ObservableObject {
         }
     }
 
+    private func reloadProjects() async {
+        isRefreshingProjects = true
+        defer { isRefreshingProjects = false }
+
+        do {
+            let snapshots = try await DockerRunner.listContainers(scope: .all).map(\.projectSnapshot)
+            let next = ComposeProjectGrouping.group(snapshots)
+            projects = next
+
+            if let selectedProjectID, !next.contains(where: { $0.id == selectedProjectID }) {
+                self.selectedProjectID = nil
+            }
+
+            let currentContainerIDs = Set(next.flatMap { $0.containers.map(\.containerID) })
+            projectLogs = projectLogs.filter { currentContainerIDs.contains($0.key) }
+
+            let composeCount = next.filter { !$0.isStandalone }.count
+            let containerCount = next.reduce(0) { $0 + $1.containerCount }
+            let runningCount = next.reduce(0) { $0 + $1.runningCount }
+            let standaloneCount = next.first(where: \.isStandalone)?.containerCount ?? 0
+            if containerCount == 0 {
+                projectStatusText = "No Docker projects or containers found"
+            } else {
+                let standaloneText = standaloneCount > 0 ? " · \(standaloneCount) standalone" : ""
+                projectStatusText = "\(composeCount) project\(composeCount == 1 ? "" : "s") · \(containerCount) containers · \(runningCount) running\(standaloneText)"
+            }
+        } catch {
+            projects = []
+            selectedProjectID = nil
+            projectStatusText = error.localizedDescription
+        }
+    }
+
     private func reloadContainers(scope requestedScope: ContainerScope, statusOverride: String? = nil) async {
         isRefreshing = true
         defer { isRefreshing = false }
@@ -1116,6 +1281,11 @@ final class ContainerStore: ObservableObject {
         isUpdatingScopeWithoutRefresh = false
     }
 
+    private func persistPreferredProjectEndpointKeys() {
+        guard let data = try? JSONEncoder().encode(preferredProjectEndpointKeys) else { return }
+        UserDefaults.standard.set(data, forKey: Self.preferredProjectEndpointKeysKey)
+    }
+
     private func updateLogFollower() {
         logFollowTask?.cancel()
         logFollowTask = nil
@@ -1178,15 +1348,32 @@ struct ContentView: View {
 
     private var activeSearchText: Binding<String> {
         Binding(
-            get: { store.mode == .containers ? store.query : store.portQuery },
+            get: {
+                switch store.mode {
+                case .projects: store.projectQuery
+                case .containers: store.query
+                case .ports: store.portQuery
+                }
+            },
             set: {
-                if store.mode == .containers {
+                switch store.mode {
+                case .projects:
+                    store.projectQuery = $0
+                case .containers:
                     store.query = $0
-                } else {
+                case .ports:
                     store.portQuery = $0
                 }
             }
         )
+    }
+
+    private var searchPrompt: String {
+        switch store.mode {
+        case .projects: "Filter projects"
+        case .containers: "Filter containers"
+        case .ports: "Filter ports"
+        }
     }
 
     private var closePortConfirmationPresented: Binding<Bool> {
@@ -1207,6 +1394,8 @@ struct ContentView: View {
         NavigationSplitView {
             VStack(spacing: 0) {
                 switch store.mode {
+                case .projects:
+                    ProjectSidebar()
                 case .containers:
                     ContainerSidebar()
                 case .ports:
@@ -1219,6 +1408,8 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 340, ideal: 420, max: 520)
         } detail: {
             switch store.mode {
+            case .projects:
+                ProjectDetailView()
             case .containers:
                 DetailView()
             case .ports:
@@ -1234,7 +1425,7 @@ struct ContentView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 190)
+                .frame(width: 285)
             }
 
             ToolbarItemGroup {
@@ -1247,6 +1438,22 @@ struct ContentView: View {
                     .pickerStyle(.segmented)
 
                     SortOrderMenu()
+                }
+
+                if store.mode == .projects {
+                    Button {
+                        store.openSelectedProjectEndpoint()
+                    } label: {
+                        Label("Open App", systemImage: "arrow.up.forward.square")
+                    }
+                    .disabled(store.selectedProject.flatMap { store.preferredEndpoint(for: $0) } == nil)
+
+                    Button {
+                        store.openSelectedProjectWorkingDirectoryInGhostty()
+                    } label: {
+                        Label("Open Shell", systemImage: "terminal")
+                    }
+                    .disabled(store.selectedProjectWorkingDirectoryURL == nil || store.isOpeningGhostty)
                 }
 
                 Button {
@@ -1285,7 +1492,7 @@ struct ContentView: View {
         .searchable(
             text: activeSearchText,
             placement: .sidebar,
-            prompt: Text(store.mode == .containers ? "Filter containers" : "Filter ports")
+            prompt: Text(searchPrompt)
         )
         .confirmationDialog(
             store.closePortConfirmationTitle,
@@ -1310,6 +1517,366 @@ struct ContentView: View {
         }
         .onAppear {
             store.startAutoRefresh()
+        }
+    }
+}
+
+struct ProjectSidebar: View {
+    @EnvironmentObject private var store: ContainerStore
+
+    var body: some View {
+        ProjectListHeader()
+
+        List(selection: Binding(
+            get: { store.selectedProjectID },
+            set: { store.selectProject($0) }
+        )) {
+            ForEach(store.filteredProjects) { project in
+                ProjectRow(project: project)
+                    .tag(project.id)
+                    .contextMenu {
+                        Button("Open App") {
+                            store.selectProject(project.id)
+                            store.openSelectedProjectEndpoint()
+                        }
+                        .disabled(store.preferredEndpoint(for: project) == nil)
+
+                        Button("Open Shell") {
+                            store.selectProject(project.id)
+                            store.openSelectedProjectWorkingDirectoryInGhostty()
+                        }
+                        .disabled(project.workingDirectory == nil || store.isOpeningGhostty)
+                    }
+            }
+        }
+        .listStyle(.sidebar)
+        .overlay {
+            if store.filteredProjects.isEmpty {
+                ContentUnavailableView(
+                    store.projects.isEmpty ? "No Docker Projects" : "No Matches",
+                    systemImage: "square.grid.2x2",
+                    description: Text(store.projects.isEmpty
+                        ? "Docker did not report any Compose projects or standalone containers."
+                        : "Try a different filter.")
+                )
+            }
+        }
+    }
+}
+
+struct ProjectListHeader: View {
+    @EnvironmentObject private var store: ContainerStore
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "square.grid.2x2")
+                .foregroundStyle(.purple)
+            Text("Project Cockpit")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer()
+            if store.isRefreshingProjects {
+                ProgressView()
+                    .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+}
+
+struct ProjectRow: View {
+    let project: ComposeProjectSnapshot
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            StatusDot(state: project.aggregateState, status: project.aggregateStatus, size: 9)
+                .padding(.top, 5)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(project.name)
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                    if project.isStandalone {
+                        Text("Unlabeled")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Text(project.serviceSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                HStack(spacing: 10) {
+                    Label(project.runningSummary, systemImage: "shippingbox")
+                    Label("\(project.endpoints.count) endpoint\(project.endpoints.count == 1 ? "" : "s")", systemImage: "network")
+                }
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 5)
+    }
+}
+
+struct ProjectDetailView: View {
+    @EnvironmentObject private var store: ContainerStore
+
+    var body: some View {
+        Group {
+            if let project = store.selectedProject {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        ProjectDetailHeader(project: project)
+                        ProjectOverview(project: project)
+                        ProjectEndpointsSection(project: project)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Services")
+                                .font(.headline)
+                            ForEach(project.containers, id: \.containerID) { container in
+                                ProjectServiceCard(project: project, container: container)
+                            }
+                        }
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                ContentUnavailableView(
+                    "Select a Project",
+                    systemImage: "square.grid.2x2",
+                    description: Text("Choose a Compose project to review its services, endpoints, workspace, and recent logs.")
+                )
+            }
+        }
+    }
+}
+
+struct ProjectDetailHeader: View {
+    @EnvironmentObject private var store: ContainerStore
+    let project: ComposeProjectSnapshot
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                StatusDot(state: project.aggregateState, status: project.aggregateStatus, size: 12)
+                Text(project.name)
+                    .font(.title2.weight(.semibold))
+                    .lineLimit(1)
+                StatusPill(text: project.aggregateStatus, style: project.statusPillStyle)
+                Spacer()
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { actions }
+                VStack(alignment: .leading, spacing: 10) { actions }
+            }
+            .controlSize(.regular)
+        }
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        Button { store.openSelectedProjectEndpoint() } label: {
+            Label("Open App", systemImage: "arrow.up.forward.square")
+        }
+        .disabled(store.preferredEndpoint(for: project) == nil)
+        .help(openAppHelp)
+
+        ProjectEndpointPicker(project: project)
+
+        Button { store.openSelectedProjectWorkingDirectoryInGhostty() } label: {
+            Label("Open Shell", systemImage: "terminal")
+        }
+        .disabled(store.selectedProjectWorkingDirectoryURL == nil || store.isOpeningGhostty)
+
+        Button { store.refreshProjects() } label: {
+            Label("Refresh Project", systemImage: "arrow.clockwise")
+        }
+        .disabled(store.isRefreshingProjects)
+    }
+
+    private var openAppHelp: String {
+        if let endpoint = store.preferredEndpoint(for: project) {
+            return "Open \(endpoint.browserURL?.absoluteString ?? endpoint.mappingText)."
+        }
+        return project.endpoints.isEmpty
+            ? "This project does not publish a host endpoint."
+            : "Choose the project's app endpoint first."
+    }
+}
+
+struct ProjectEndpointPicker: View {
+    @EnvironmentObject private var store: ContainerStore
+    let project: ComposeProjectSnapshot
+
+    var body: some View {
+        Menu {
+            if project.endpoints.isEmpty {
+                Text("No published endpoints")
+            } else {
+                ForEach(project.endpoints) { endpoint in
+                    Button {
+                        store.setPreferredProjectEndpoint(endpoint, for: project)
+                    } label: {
+                        Label(
+                            "\(endpoint.serviceName) · \(endpoint.mappingText)",
+                            systemImage: store.preferredEndpoint(for: project)?.id == endpoint.id ? "checkmark" : "network"
+                        )
+                    }
+                }
+            }
+        } label: {
+            Label(endpointLabel, systemImage: "network")
+        }
+        .disabled(project.endpoints.isEmpty)
+    }
+
+    private var endpointLabel: String {
+        guard let endpoint = store.preferredEndpoint(for: project) else { return "Choose App Endpoint" }
+        return "App :\(endpoint.hostPort)"
+    }
+}
+
+struct ProjectOverview: View {
+    let project: ComposeProjectSnapshot
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 34, verticalSpacing: 8) {
+            GridRow {
+                MetadataColumn(items: [
+                    ("Services", String(project.containerCount)),
+                    ("Running", "\(project.runningCount) of \(project.containerCount)"),
+                    ("Healthy", String(project.healthyCount))
+                ])
+                MetadataColumn(items: [
+                    ("Working Directory", project.workingDirectory ?? "-"),
+                    ("Published Endpoints", String(project.endpoints.count)),
+                    ("Status", project.aggregateStatus)
+                ])
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+struct ProjectEndpointsSection: View {
+    @EnvironmentObject private var store: ContainerStore
+    let project: ComposeProjectSnapshot
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Endpoints")
+                .font(.headline)
+
+            if project.endpoints.isEmpty {
+                EmptySectionText("No host ports are published by this project.")
+            } else {
+                ForEach(project.endpoints) { endpoint in
+                    HStack(spacing: 10) {
+                        Image(systemName: "network")
+                            .foregroundStyle(.blue)
+                            .frame(width: 18)
+                        Text(endpoint.serviceName)
+                            .font(.callout.weight(.medium))
+                        Text(endpoint.mappingText)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(store.preferredEndpoint(for: project)?.id == endpoint.id ? "Primary" : "Use for App") {
+                            store.setPreferredProjectEndpoint(endpoint, for: project)
+                        }
+                        .disabled(store.preferredEndpoint(for: project)?.id == endpoint.id)
+                        Button("Open") {
+                            store.openProjectEndpoint(endpoint, in: project)
+                        }
+                        .disabled(endpoint.browserURL == nil)
+                    }
+                    .padding(10)
+                    .background(.quaternary.opacity(0.45))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+        }
+    }
+}
+
+struct ProjectServiceCard: View {
+    @EnvironmentObject private var store: ContainerStore
+    let project: ComposeProjectSnapshot
+    let container: ProjectContainerSnapshot
+    @State private var logsExpanded = false
+
+    private var endpoints: [ComposeProjectEndpoint] {
+        project.endpoints.filter { $0.containerID == container.containerID }
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $logsExpanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Last 100 log lines")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Refresh") {
+                        store.loadProjectLog(containerID: container.containerID, force: true)
+                    }
+                    .disabled(store.loadingProjectLogIDs.contains(container.containerID))
+                }
+
+                if store.loadingProjectLogIDs.contains(container.containerID) && store.projectLogs[container.containerID] == nil {
+                    ProgressView("Loading logs...")
+                        .frame(maxWidth: .infinity, minHeight: 90)
+                } else {
+                    ScrollView([.vertical, .horizontal]) {
+                        Text(colorizedLogText(store.projectLogs[container.containerID] ?? "No log output returned."))
+                            .font(.system(size: 11, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                    }
+                    .frame(minHeight: 100, maxHeight: 220)
+                    .background(Color(nsColor: NSColor(calibratedWhite: 0.055, alpha: 1)))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+            }
+            .padding(.top, 10)
+        } label: {
+            HStack(spacing: 10) {
+                StatusDot(state: container.state, status: container.status, size: 9)
+                Text(container.displayName)
+                    .font(.body.weight(.semibold))
+                Text(container.containerName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                if !endpoints.isEmpty {
+                    Text(endpoints.map { ":\($0.hostPort)" }.joined(separator: ", "))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                StatusPill(
+                    text: container.status.isEmpty ? container.state.capitalized : container.status,
+                    style: container.isUnhealthy ? .bad : (container.isRunning ? .good : .neutral)
+                )
+            }
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.35))
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .onChange(of: logsExpanded) { _, isExpanded in
+            if isExpanded {
+                store.loadProjectLog(containerID: container.containerID)
+            }
         }
     }
 }
@@ -1951,28 +2518,36 @@ struct LogsSection: View {
         }
     }
 
-    private func colorizedLogText(_ logs: String) -> AttributedString {
-        var result = AttributedString(logs)
-        result.foregroundColor = Color(nsColor: NSColor(calibratedWhite: 0.84, alpha: 1))
+}
 
-        let markers: [(String, Color)] = [
-            ("ERROR", .red),
-            ("ERR", .red),
-            ("WARN", .orange),
-            ("WARNING", .orange),
-            ("INFO", .green),
-            ("DEBUG", .blue)
-        ]
+extension ComposeProjectSnapshot {
+    var aggregateState: String {
+        if runningCount == containerCount, containerCount > 0 { return "running" }
+        if runningCount == 0 { return "exited" }
+        return "partial"
+    }
 
-        for (marker, color) in markers {
-            var searchRange = result.startIndex..<result.endIndex
-            while let range = result[searchRange].range(of: marker, options: [.caseInsensitive]) {
-                result[range].foregroundColor = color
-                result[range].font = .system(size: 12, weight: .semibold, design: .monospaced)
-                searchRange = range.upperBound..<result.endIndex
-            }
-        }
-        return result
+    var aggregateStatus: String {
+        if unhealthyCount > 0 { return "Unhealthy" }
+        if runningCount == 0 { return "Stopped" }
+        if runningCount < containerCount { return "Needs Attention" }
+        if healthyCount > 0 { return "Healthy" }
+        return "Running"
+    }
+
+    var statusPillStyle: PillStyle {
+        if unhealthyCount > 0 { return .bad }
+        return runningCount == containerCount && containerCount > 0 ? .good : .neutral
+    }
+
+    var runningSummary: String {
+        "\(runningCount)/\(containerCount) running"
+    }
+
+    var serviceSummary: String {
+        let names = containers.map(\.displayName)
+        guard names.count > 3 else { return names.joined(separator: " · ") }
+        return names.prefix(3).joined(separator: " · ") + " +\(names.count - 3)"
     }
 }
 
@@ -1997,6 +2572,7 @@ struct SortOrderMenu: View {
 enum PillStyle {
     case good
     case neutral
+    case bad
 }
 
 struct StatusPill: View {
@@ -2017,6 +2593,7 @@ struct StatusPill: View {
         switch style {
         case .good: Color.green.opacity(0.18)
         case .neutral: Color.secondary.opacity(0.16)
+        case .bad: Color.red.opacity(0.18)
         }
     }
 
@@ -2024,6 +2601,7 @@ struct StatusPill: View {
         switch style {
         case .good: .green
         case .neutral: .secondary
+        case .bad: .red
         }
     }
 }
@@ -2071,7 +2649,7 @@ struct StatusBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(store.mode == .containers ? store.statusText : store.portStatusText)
+            Text(statusText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -2084,8 +2662,18 @@ struct StatusBar: View {
         .padding(.vertical, 8)
     }
 
+    private var statusText: String {
+        switch store.mode {
+        case .projects: store.projectStatusText
+        case .containers: store.statusText
+        case .ports: store.portStatusText
+        }
+    }
+
     private var trailingText: String {
         switch store.mode {
+        case .projects:
+            return "Project workspaces"
         case .containers:
             return store.scope == .running ? "Running only" : "All containers"
         case .ports:
@@ -2129,6 +2717,17 @@ struct MenuBarContent: View {
         Divider()
 
         switch store.mode {
+        case .projects:
+            if store.projects.isEmpty {
+                Text("No Docker projects")
+            } else {
+                ForEach(store.projects.prefix(20)) { project in
+                    Button(project.name) {
+                        store.selectProject(project.id)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                }
+            }
         case .containers:
             if store.containers.isEmpty {
                 Text(store.menuEmptyText)
@@ -2188,9 +2787,8 @@ struct ContainerReviewApp: App {
 
         .commands {
             CommandGroup(after: .newItem) {
-                Button("Refresh Containers") {
-                    store.mode = .containers
-                    store.refresh()
+                Button("Refresh Current View") {
+                    store.refreshActive()
                     store.refreshDockerStatus()
                 }
                 .keyboardShortcut("r", modifiers: [.command])
@@ -2209,6 +2807,30 @@ struct ContainerReviewApp: App {
             }
         }
     }
+}
+
+private func colorizedLogText(_ logs: String) -> AttributedString {
+    var result = AttributedString(logs)
+    result.foregroundColor = Color(nsColor: NSColor(calibratedWhite: 0.84, alpha: 1))
+
+    let markers: [(String, Color)] = [
+        ("ERROR", .red),
+        ("ERR", .red),
+        ("WARN", .orange),
+        ("WARNING", .orange),
+        ("INFO", .green),
+        ("DEBUG", .blue)
+    ]
+
+    for (marker, color) in markers {
+        var searchRange = result.startIndex..<result.endIndex
+        while let range = result[searchRange].range(of: marker, options: [.caseInsensitive]) {
+            result[range].foregroundColor = color
+            result[range].font = .system(size: 12, weight: .semibold, design: .monospaced)
+            searchRange = range.upperBound..<result.endIndex
+        }
+    }
+    return result
 }
 
 private func formatDockerDate(_ value: String) -> String {

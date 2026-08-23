@@ -54,9 +54,23 @@ public enum LsofListenParser {
     }
 }
 
-public struct DockerPublishedPort: Equatable, Hashable {
+public struct DockerPublishedPort: Equatable, Hashable, Sendable {
     public let hostAddress: String
     public let hostPort: Int
+    public let containerPort: Int?
+    public let transportProtocol: String?
+
+    public init(
+        hostAddress: String,
+        hostPort: Int,
+        containerPort: Int? = nil,
+        transportProtocol: String? = nil
+    ) {
+        self.hostAddress = hostAddress
+        self.hostPort = hostPort
+        self.containerPort = containerPort
+        self.transportProtocol = transportProtocol
+    }
 }
 
 public enum DockerPublishedPortParser {
@@ -69,19 +83,33 @@ public enum DockerPublishedPortParser {
     private static func parseMapping(_ value: String) -> DockerPublishedPort? {
         guard let arrow = value.range(of: "->") else { return nil }
         let hostSide = String(value[..<arrow.lowerBound])
+        let containerSide = String(value[arrow.upperBound...])
+        let containerParts = containerSide.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        let containerPort = containerParts.first.flatMap { Int($0) }
+        let transportProtocol = containerParts.count == 2 ? String(containerParts[1]) : nil
 
         if hostSide.hasPrefix("[") {
             guard let closeBracket = hostSide.firstIndex(of: "]") else { return nil }
             let address = String(hostSide[hostSide.index(after: hostSide.startIndex)..<closeBracket])
             let remainder = hostSide[hostSide.index(after: closeBracket)...]
             guard remainder.hasPrefix(":"), let port = Int(remainder.dropFirst()) else { return nil }
-            return DockerPublishedPort(hostAddress: address, hostPort: port)
+            return DockerPublishedPort(
+                hostAddress: address,
+                hostPort: port,
+                containerPort: containerPort,
+                transportProtocol: transportProtocol
+            )
         }
 
         guard let separator = hostSide.lastIndex(of: ":") else { return nil }
         let address = String(hostSide[..<separator])
         let portText = hostSide[hostSide.index(after: separator)...]
         guard let port = Int(portText) else { return nil }
-        return DockerPublishedPort(hostAddress: address, hostPort: port)
+        return DockerPublishedPort(
+            hostAddress: address,
+            hostPort: port,
+            containerPort: containerPort,
+            transportProtocol: transportProtocol
+        )
     }
 }

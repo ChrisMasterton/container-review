@@ -11,6 +11,10 @@ whether a listener appears to be Docker-backed or a host process.
 
 ## Features
 
+- Groups Compose services into project workspaces with aggregate running and health status.
+- Shows each project's services and published endpoints in one cockpit view.
+- Remembers a user-selected app endpoint per project for one-click browser access.
+- Loads a bounded 100-line log tail only when a project's service is expanded.
 - Refreshes the local container list every 4 seconds.
 - Shows container name, image, state, status, creation age, ports, and Compose labels.
 - Displays richer metadata from `docker inspect` when you select a container.
