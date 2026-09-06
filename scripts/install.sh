@@ -11,19 +11,12 @@ target_app="${install_dir}/${app_name}.app"
 
 "${script_dir}/build-app.sh"
 
-if [[ ! -d "$app_dir" ]]; then
-    echo "Expected app bundle was not built: ${app_dir}" >&2
-    exit 1
-fi
-
 copy_app() {
     rm -rf "$target_app"
     ditto "$app_dir" "$target_app"
 }
 
-if [[ ! -d "$install_dir" ]]; then
-    mkdir -p "$install_dir"
-fi
+mkdir -p "$install_dir"
 
 if [[ -w "$install_dir" ]]; then
     copy_app

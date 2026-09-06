@@ -29,14 +29,13 @@ import Testing
     #expect(ContainerListPresentation.statusText(
         visibleCount: 0,
         isRunningScope: false,
-        hiddenNonRunningCount: nil
+        hiddenNonRunningCount: 0
     ) == "No containers found")
 }
 
 @Test func queryEmptyStateStillReportsNoMatches() {
     #expect(ContainerListPresentation.emptyTitle(
         hasVisibleContainers: true,
-        isRunningScope: true,
-        hiddenNonRunningCount: 10
+        isRunningScope: true
     ) == "No Matches")
 }

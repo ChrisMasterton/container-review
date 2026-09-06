@@ -6,8 +6,8 @@ especially handy on machines where Docker runs through Colima instead of Docker
 Desktop.
 
 The app gives you a lightweight desktop view of what is running, which project
-or Compose service a container belongs to, which host ports are listening, and
-whether a listener appears to be Docker-backed or a host process.
+or Compose service a container belongs to, and which local processes are
+listening on TCP ports.
 
 ## Features
 
@@ -15,18 +15,18 @@ whether a listener appears to be Docker-backed or a host process.
 - Shows each project's services and published endpoints in one cockpit view.
 - Remembers a user-selected app endpoint per project for one-click browser access.
 - Loads a bounded 100-line log tail only when a project's service is expanded.
-- Refreshes the local container list every 4 seconds.
+- Refreshes the active list every 4 seconds while the window is open; Running and All filter the same container snapshot.
+- Provides a menu-bar shortcut to reopen the single app window.
 - Shows container name, image, state, status, creation age, ports, and Compose labels.
 - Displays richer metadata from `docker inspect` when you select a container.
 - Shows bounded logs with `docker logs --tail <N> --timestamps`.
 - Keeps log following off by default; when enabled, the selected container's log
   tail refreshes every 2 seconds.
-- Opens mapped HTTP ports in the browser when Docker reports host bindings.
+- Offers “Open as HTTP” for a chosen TCP binding or listener; the app does not infer its protocol.
 - Opens a new Ghostty shell at a selected Compose container's reported host working directory.
 - Stops only the selected container with `docker stop <container-id>` and verifies the stopped state.
 - Shows listening local TCP ports from the OS without actively scanning ports.
-- Labels listening ports as Docker-backed when they match a running container's published host port.
-- Closes a selected port with confirmation: Docker-backed ports stop the publishing container, while host-process ports send `SIGTERM` to the owning PID.
+- Shows each listener’s command, PID, user, address, and port, with copy and browser actions.
 
 ## Requirements
 
@@ -36,9 +36,9 @@ whether a listener appears to be Docker-backed or a host process.
 - Optional: Colima, if you use Colima as the Docker backend.
 - Optional: Ghostty 1.3 or newer, for opening a shell from a container's Compose working directory.
 
-Container Review searches common Homebrew Docker and Colima paths first, then
-falls back to `env docker` and `env colima`. The Ports view uses `lsof` to ask
-macOS for listening TCP sockets.
+Container Review searches common Homebrew and system paths for Docker and
+`lsof`, then falls back to the environment’s PATH. The Ports view uses `lsof`
+to ask macOS for listening TCP sockets.
 
 Opening a Ghostty shell uses Ghostty's macOS Automation support. macOS may ask
 you to allow Container Review to control Ghostty the first time you use it.
@@ -107,8 +107,9 @@ Pass another version if you are preparing a different release:
 Container Review is local-only. It does not send container information anywhere.
 It shells out to the local Docker CLI for container lists, inspection data, logs,
 and stop actions. The Ports view shells out to `lsof -nP -iTCP -sTCP:LISTEN`;
-it does not probe or connect to ports. Closing a host-process port sends
-`SIGTERM` to the owning PID after confirmation.
+it does not probe or connect to ports. The Ports view is read-only: a matching
+port number does not establish which container owns a listener. To stop a
+container, select it in the Containers view.
 
 The destructive action in the UI is scoped to the target container: stopping a
 container calls `docker stop` with that container's ID and then verifies the
@@ -120,11 +121,25 @@ Useful commands:
 
 ```bash
 swift build
+swift test
 swift run
 ./scripts/build-app.sh
 ./scripts/install.sh
 ./package-release.sh
 ```
+
+The Docker lifecycle test is opt-in and uses a locally cached image containing
+`/bin/sh`. It creates two isolated containers, verifies selection, stdout/stderr
+logs and stopping, then removes them and their anonymous volumes:
+
+```bash
+CONTAINER_REVIEW_TEST_IMAGE=mongo:7 swift test
+```
+
+Inspection state belongs to one immutable container ID. Keep async details,
+logs, and actions bound to that ID; list selection must never retarget an
+in-flight command. Command failures and malformed Docker records must remain
+visible errors, not empty successful results.
 
 The generated build products live under `.build/` and are intentionally ignored
 by git. Local release zips live under `dist/`, which is also ignored.
