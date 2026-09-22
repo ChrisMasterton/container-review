@@ -27,6 +27,10 @@ listening on TCP ports.
 - Stops only the selected container with `docker stop <container-id>` and verifies the stopped state.
 - Shows listening local TCP ports from the OS without actively scanning ports.
 - Shows each listener’s command, PID, user, address, and port, with copy and browser actions.
+- Warns on every page once the Mac has been up 30 days, with the date macOS's 32-bit
+  millisecond TCP clock wraps (49.7 days of uptime). After the wrap, TIME_WAIT sockets
+  can stop expiring until the Mac restarts. The Ports view adds a more specific warning
+  when at least a quarter of the ephemeral port range on one local address is in TIME_WAIT.
 
 ## Requirements
 
@@ -106,8 +110,9 @@ Pass another version if you are preparing a different release:
 
 Container Review is local-only. It does not send container information anywhere.
 It shells out to the local Docker CLI for container lists, inspection data, logs,
-and stop actions. The Ports view shells out to `lsof -nP -iTCP -sTCP:LISTEN`;
-it does not probe or connect to ports. The Ports view is read-only: a matching
+and stop actions. The Ports view shells out to `lsof -nP -iTCP -sTCP:LISTEN`,
+and to `netstat -an -p tcp` to count TIME_WAIT sockets; it does not probe or
+connect to ports. The Ports view is read-only: a matching
 port number does not establish which container owns a listener. To stop a
 container, select it in the Containers view.
 

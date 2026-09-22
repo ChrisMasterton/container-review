@@ -518,6 +518,32 @@ enum PortRunner {
         if output.exitStatus == 1, output.stdout.isEmpty, output.stderr.isEmpty { return [] }
         return LsofListenParser.parse(try output.checked(command: "lsof"))
     }
+
+    static func socketPressure() async throws -> SocketPressure {
+        let first = try sysctlInt("net.inet.ip.portrange.first")
+        let last = try sysctlInt("net.inet.ip.portrange.last")
+        guard first <= last else {
+            throw CommandError.commandFailed(command: "sysctl", detail: "Invalid ephemeral port range \(first)-\(last)")
+        }
+        let output = try await ToolRunner.run(ToolRunner.executable(named: "netstat"), arguments: ["-an", "-p", "tcp"])
+        return SocketPressure(
+            uptime: ProcessInfo.processInfo.systemUptime,
+            ephemeralPorts: first...last,
+            timeWaitByLocalAddress: NetstatTimeWaitParser.countsByLocalAddress(
+                try output.checked(command: "netstat"),
+                localPorts: first...last
+            )
+        )
+    }
+
+    private static func sysctlInt(_ name: String) throws -> Int {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname(name, &value, &size, nil, 0) == 0 else {
+            throw CommandError.commandFailed(command: "sysctl", detail: "Couldn't read \(name)")
+        }
+        return Int(value)
+    }
 }
 
 @MainActor
@@ -581,8 +607,11 @@ final class ContainerStore: ObservableObject {
     @Published var selectedContainerID: String?
     @Published private(set) var portListeners: [LsofListener] = []
     @Published var selectedPortID: String?
+    @Published private(set) var socketPressure: SocketPressure?
+    @Published private(set) var uptime = ProcessInfo.processInfo.systemUptime
     @Published private(set) var containerError: String?
     @Published private(set) var portError: String?
+    @Published private(set) var socketPressureError: String?
     @Published private(set) var isRefreshing = false
     @Published private(set) var isStopping = false
     @Published var actionError: String?
@@ -651,6 +680,12 @@ final class ContainerStore: ObservableObject {
 
     var selectedPort: LsofListener? {
         portListeners.first { $0.id == selectedPortID }
+    }
+
+    /// The Ports view's measured TIME_WAIT pressure is more specific than the uptime alone.
+    var systemWarning: SystemWarning? {
+        if mode == .ports, let warning = socketPressure?.warning { return warning }
+        return UptimeWarning.warning(uptime: uptime, now: Date())
     }
 
     var hiddenNonRunningContainerCount: Int {
@@ -729,20 +764,12 @@ final class ContainerStore: ObservableObject {
         let task = Task {
             isRefreshing = true
             defer { isRefreshing = false }
+            uptime = ProcessInfo.processInfo.systemUptime
             switch mode {
             case .projects, .containers: await reloadContainers()
             case .ports:
-                do {
-                    portListeners = try await PortRunner.listListeners().sorted {
-                        ($0.port, $0.address, $0.command, $0.pid) < ($1.port, $1.address, $1.command, $1.pid)
-                    }
-                    portError = nil
-                    if !portListeners.contains(where: { $0.id == selectedPortID }) { selectedPortID = nil }
-                } catch {
-                    portListeners = []
-                    selectedPortID = nil
-                    portError = error.localizedDescription
-                }
+                await reloadPortListeners()
+                await reloadSocketPressure()
             }
         }
         refreshTask = task
@@ -775,6 +802,30 @@ final class ContainerStore: ObservableObject {
         }
         reconcileContainerSelection()
         if !projects.contains(where: { $0.id == selectedProjectID }) { selectedProjectID = nil }
+    }
+
+    private func reloadPortListeners() async {
+        do {
+            portListeners = try await PortRunner.listListeners().sorted {
+                ($0.port, $0.address, $0.command, $0.pid) < ($1.port, $1.address, $1.command, $1.pid)
+            }
+            portError = nil
+            if !portListeners.contains(where: { $0.id == selectedPortID }) { selectedPortID = nil }
+        } catch {
+            portListeners = []
+            selectedPortID = nil
+            portError = error.localizedDescription
+        }
+    }
+
+    private func reloadSocketPressure() async {
+        do {
+            socketPressure = try await PortRunner.socketPressure()
+            socketPressureError = nil
+        } catch {
+            socketPressure = nil
+            socketPressureError = error.localizedDescription
+        }
     }
 
     private func reconcileContainerSelection() {
@@ -848,6 +899,10 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             VStack(spacing: 0) {
+                if let warning = store.systemWarning {
+                    SystemWarningBanner(warning: warning)
+                }
+
                 switch store.mode {
                 case .projects:
                     ProjectSidebar()
@@ -1319,6 +1374,15 @@ struct PortSidebar: View {
     var body: some View {
         ListHeader(title: "Listening Ports", symbol: "network")
 
+        if let error = store.socketPressureError {
+            Label("Couldn't check TIME_WAIT sockets: \(error)", systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+
         List(selection: $store.selectedPortID) {
             ForEach(store.filteredPortListeners) { listener in
                 PortRow(listener: listener)
@@ -1339,6 +1403,26 @@ struct PortSidebar: View {
                 )
             }
         }
+    }
+}
+
+struct SystemWarningBanner: View {
+    let warning: SystemWarning
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(warning.title, systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.orange)
+            Text(warning.message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.12), ignoresSafeAreaEdges: [])
     }
 }
 

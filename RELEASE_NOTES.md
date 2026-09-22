@@ -1,5 +1,16 @@
 # Release Notes
 
+## 2026-09-22
+
+### Added
+
+- Every page warns once the Mac has been up 30 days, and says when to restart before
+  macOS's TCP clock wraps at 49.7 days of uptime.
+- The Ports view warns about TCP port pressure when the Mac has been up more than
+  49.7 days and TIME_WAIT sockets hold at least 25% of the ephemeral port range on
+  one local address. That uptime is when macOS's TCP clock wraps and TIME_WAIT
+  sockets can stop expiring; restarting frees them.
+
 ## 2026-08-23
 
 ### Added
