@@ -79,39 +79,48 @@ public enum DockerPublishedPortParser {
     public static func parse(_ value: String) -> [DockerPublishedPort] {
         value
             .split(separator: ",", omittingEmptySubsequences: true)
-            .compactMap { parseMapping(String($0).trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .flatMap { parseMapping(String($0).trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
 
-    private static func parseMapping(_ value: String) -> DockerPublishedPort? {
-        guard let arrow = value.range(of: "->") else { return nil }
+    private static func parseMapping(_ value: String) -> [DockerPublishedPort] {
+        guard let arrow = value.range(of: "->") else { return [] }
         let hostSide = String(value[..<arrow.lowerBound])
         let containerSide = String(value[arrow.upperBound...])
         let containerParts = containerSide.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-        let containerPort = containerParts.first.flatMap { Int($0) }
+        guard let containerPortText = containerParts.first,
+              let containerPorts = portRange(String(containerPortText)) else { return [] }
         let transportProtocol = containerParts.count == 2 ? String(containerParts[1]) : nil
 
+        let address: String
+        let hostPortText: String
         if hostSide.hasPrefix("[") {
-            guard let closeBracket = hostSide.firstIndex(of: "]") else { return nil }
-            let address = String(hostSide[hostSide.index(after: hostSide.startIndex)..<closeBracket])
+            guard let closeBracket = hostSide.firstIndex(of: "]") else { return [] }
+            address = String(hostSide[hostSide.index(after: hostSide.startIndex)..<closeBracket])
             let remainder = hostSide[hostSide.index(after: closeBracket)...]
-            guard remainder.hasPrefix(":"), let port = Int(remainder.dropFirst()) else { return nil }
-            return DockerPublishedPort(
+            guard remainder.hasPrefix(":") else { return [] }
+            hostPortText = String(remainder.dropFirst())
+        } else {
+            guard let separator = hostSide.lastIndex(of: ":") else { return [] }
+            address = String(hostSide[..<separator])
+            hostPortText = String(hostSide[hostSide.index(after: separator)...])
+        }
+
+        guard let hostPorts = portRange(hostPortText), hostPorts.count == containerPorts.count else { return [] }
+        return zip(hostPorts, containerPorts).map { hostPort, containerPort in
+            DockerPublishedPort(
                 hostAddress: address,
-                hostPort: port,
+                hostPort: hostPort,
                 containerPort: containerPort,
                 transportProtocol: transportProtocol
             )
         }
+    }
 
-        guard let separator = hostSide.lastIndex(of: ":") else { return nil }
-        let address = String(hostSide[..<separator])
-        let portText = hostSide[hostSide.index(after: separator)...]
-        guard let port = Int(portText) else { return nil }
-        return DockerPublishedPort(
-            hostAddress: address,
-            hostPort: port,
-            containerPort: containerPort,
-            transportProtocol: transportProtocol
-        )
+    private static func portRange(_ value: String) -> ClosedRange<Int>? {
+        let parts = value.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = parts.first, let lower = Int(first),
+              let upper = parts.count == 1 ? lower : Int(parts[1]),
+              (1...65535).contains(lower), (lower...65535).contains(upper) else { return nil }
+        return lower...upper
     }
 }

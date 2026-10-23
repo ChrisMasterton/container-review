@@ -57,24 +57,33 @@ public struct ComposeProjectEndpoint: Identifiable, Equatable, Sendable {
     public let transportProtocol: String?
 
     public var id: String {
-        "\(containerID):\(displayHost):\(hostPort)"
+        "\(containerID):\(displayHost):\(hostPort)/\(transportProtocol ?? "")"
     }
 
     public var preferenceKey: String {
+        preferenceKey(host: displayHost)
+    }
+
+    // Earlier versions collapsed explicit loopback addresses into localhost when saving a choice.
+    public var legacyPreferenceKey: String {
+        preferenceKey(host: ["127.0.0.1", "::1"].contains(hostAddress) ? "localhost" : displayHost)
+    }
+
+    private func preferenceKey(host: String) -> String {
         let stablePort = containerPort ?? hostPort
-        return "\(serviceName.lowercased())|\(displayHost)|\(stablePort)|\(transportProtocol ?? "")"
+        return "\(serviceName.lowercased())|\(host)|\(stablePort)|\(transportProtocol ?? "")"
     }
 
     public var displayHost: String {
         switch hostAddress {
-        case "", "*", "0.0.0.0", "127.0.0.1", "::", "::1": "localhost"
+        case "", "*", "0.0.0.0", "::": "localhost"
         default: hostAddress
         }
     }
 
     public var browserURL: URL? {
-        let scheme = containerPort == 443 || hostPort == 443 ? "https" : "http"
-        return URL(string: "\(scheme)://\(displayHost):\(hostPort)")
+        guard transportProtocol == "tcp" else { return nil }
+        return LocalHTTPURL.make(host: displayHost, port: hostPort)
     }
 
     public var mappingText: String {
@@ -108,14 +117,16 @@ public struct ComposeProjectSnapshot: Identifiable, Equatable, Sendable {
                     containerPort: port.containerPort,
                     transportProtocol: port.transportProtocol
                 )
-                let bindingKey = "\(endpoint.displayHost):\(endpoint.hostPort)"
+                let bindingKey = "\(endpoint.displayHost):\(endpoint.hostPort)/\(endpoint.transportProtocol ?? "")"
                 guard seenBindings.insert(bindingKey).inserted else { return nil }
                 return endpoint
             }
         }
         .sorted {
             if $0.hostPort != $1.hostPort { return $0.hostPort < $1.hostPort }
-            return $0.displayHost.localizedStandardCompare($1.displayHost) == .orderedAscending
+            let hostComparison = $0.displayHost.localizedStandardCompare($1.displayHost)
+            if hostComparison != .orderedSame { return hostComparison == .orderedAscending }
+            return ($0.transportProtocol ?? "") < ($1.transportProtocol ?? "")
         }
     }
 }

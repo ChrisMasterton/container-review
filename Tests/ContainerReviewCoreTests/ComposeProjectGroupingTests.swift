@@ -58,6 +58,48 @@ import Testing
     #expect(projects[0].endpoints[0].preferenceKey == "web|localhost|5173|tcp")
 }
 
+@Test func projectEndpointsKeepTCPAndUDPBindingsDistinct() {
+    let project = ComposeProjectGrouping.group([
+        snapshot(id: "web", project: "Example", service: "web", directory: "/tmp/example", ports: [
+            DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: 8080, containerPort: 80, transportProtocol: "udp"),
+            DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: 8080, containerPort: 80, transportProtocol: "tcp")
+        ])
+    ])[0]
+
+    #expect(project.endpoints.count == 2)
+    #expect(Set(project.endpoints.map(\.id)).count == 2)
+    #expect(project.endpoints.first { $0.transportProtocol == "udp" }?.browserURL == nil)
+    #expect(project.endpoints.first { $0.transportProtocol == "tcp" }?.browserURL != nil)
+}
+
+@Test func projectHTTPActionsHandleIPv6AndDoNotInferTLSFromPorts() throws {
+    let project = ComposeProjectGrouping.group([
+        snapshot(id: "web", project: "Example", service: "web", directory: "/tmp/example", ports: [
+            DockerPublishedPort(hostAddress: "2001:db8::2", hostPort: 8443, containerPort: 443, transportProtocol: "tcp"),
+            DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: 443, containerPort: 80, transportProtocol: "tcp")
+        ])
+    ])[0]
+
+    let ipv6 = try #require(project.endpoints.first { $0.hostPort == 8443 })
+    #expect(ipv6.browserURL?.absoluteString == "http://[2001:db8::2]:8443")
+    #expect(project.endpoints.first { $0.hostPort == 443 }?.browserURL?.scheme == "http")
+}
+
+@Test func projectEndpointsPreserveExplicitLoopbackBindings() throws {
+    let project = ComposeProjectGrouping.group([
+        snapshot(id: "web", project: "Example", service: "web", directory: "/tmp/example", ports: [
+            DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: 8080, containerPort: 80, transportProtocol: "tcp"),
+            DockerPublishedPort(hostAddress: "::1", hostPort: 8080, containerPort: 81, transportProtocol: "tcp")
+        ])
+    ])[0]
+
+    #expect(project.endpoints.count == 2)
+    #expect(Set(project.endpoints.map(\.id)).count == 2)
+    #expect(Set(project.endpoints.compactMap { $0.browserURL?.absoluteString }) == [
+        "http://127.0.0.1:8080", "http://[::1]:8080"
+    ])
+}
+
 private func snapshot(
     id: String,
     project: String?,

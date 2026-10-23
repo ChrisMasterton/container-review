@@ -557,10 +557,20 @@ final class ContainerInspection: ObservableObject {
     @Published private(set) var isLoadingLogs = false
     @Published var followLogs = false
     @Published var tailLines = 200
+    private let loadLogs: (String, Int) async throws -> String
+    private let loadDetails: (String) async throws -> ContainerDetail
+    private var detailRefreshRequested = false
 
-    init(id: String, tailLines: Int = 200) {
+    init(
+        id: String,
+        tailLines: Int = 200,
+        loadLogs: @escaping (String, Int) async throws -> String = { try await DockerRunner.logs(id: $0, tailLines: $1) },
+        loadDetails: @escaping (String) async throws -> ContainerDetail = { try await DockerRunner.inspect(id: $0) }
+    ) {
         self.id = id
         self.tailLines = tailLines
+        self.loadLogs = loadLogs
+        self.loadDetails = loadDetails
     }
 
     var workingDirectory: URL? {
@@ -571,29 +581,48 @@ final class ContainerInspection: ObservableObject {
     }
 
     func refreshDetails() async {
+        detailRefreshRequested = true
         guard !isLoadingDetail else { return }
         isLoadingDetail = true
         defer { isLoadingDetail = false }
-        do {
-            detail = try await DockerRunner.inspect(id: id)
-            detailError = nil
-        } catch {
-            detail = nil
-            detailError = error.localizedDescription
-        }
+        repeat {
+            detailRefreshRequested = false
+            do {
+                let loadedDetail = try await loadDetails(id)
+                if !detailRefreshRequested {
+                    detail = loadedDetail
+                    detailError = nil
+                }
+            } catch {
+                if !detailRefreshRequested {
+                    detail = nil
+                    detailError = error.localizedDescription
+                }
+            }
+        } while detailRefreshRequested
     }
 
     func refreshLogs() async {
         guard !isLoadingLogs else { return }
         isLoadingLogs = true
         defer { isLoadingLogs = false }
-        do {
-            logs = try await DockerRunner.logs(id: id, tailLines: tailLines)
-            logsError = nil
-        } catch {
-            logs = ""
-            logsError = error.localizedDescription
-        }
+        var requestedTail: Int
+        repeat {
+            requestedTail = tailLines
+            do {
+                let output = try await loadLogs(id, requestedTail)
+                if requestedTail == tailLines {
+                    logs = output
+                    logsError = nil
+                }
+            } catch {
+                if requestedTail == tailLines {
+                    logs = ""
+                    logsError = error.localizedDescription
+                }
+            }
+            // A new SwiftUI task may already have been coalesced into this request.
+        } while requestedTail != tailLines
     }
 }
 
@@ -624,10 +653,18 @@ final class ContainerStore: ObservableObject {
     private var refreshTask: Task<Void, Never>?
 
     private let defaults: UserDefaults
+    private let loadContainers: () async throws -> [ContainerSummary]
+    private let loadPortListeners: () async throws -> [LsofListener]
     private static let preferredProjectEndpointKeysKey = "preferredProjectEndpointKeys"
 
-    init(defaults: UserDefaults = .standard) {
+    init(
+        defaults: UserDefaults = .standard,
+        loadContainers: @escaping () async throws -> [ContainerSummary] = { try await DockerRunner.listContainers() },
+        loadPortListeners: @escaping () async throws -> [LsofListener] = { try await PortRunner.listListeners() }
+    ) {
         self.defaults = defaults
+        self.loadContainers = loadContainers
+        self.loadPortListeners = loadPortListeners
         if let data = defaults.data(forKey: Self.preferredProjectEndpointKeysKey),
            let saved = try? JSONDecoder().decode([String: String].self, from: data) {
             preferredProjectEndpointKeys = saved
@@ -656,14 +693,17 @@ final class ContainerStore: ObservableObject {
     }
 
     func preferredEndpoint(for project: ComposeProjectSnapshot) -> ComposeProjectEndpoint? {
-        if let preferredKey = preferredProjectEndpointKeys[project.id],
-           let endpoint = project.endpoints.first(where: { $0.preferenceKey == preferredKey }) {
-            return endpoint
+        let endpoints = project.endpoints.filter { $0.browserURL != nil }
+        if let preferredKey = preferredProjectEndpointKeys[project.id] {
+            if let endpoint = endpoints.first(where: { $0.preferenceKey == preferredKey }) { return endpoint }
+            let legacyMatches = endpoints.filter { $0.legacyPreferenceKey == preferredKey }
+            if legacyMatches.count == 1 { return legacyMatches.first }
         }
-        return project.endpoints.count == 1 ? project.endpoints.first : nil
+        return endpoints.count == 1 ? endpoints.first : nil
     }
 
     func setPreferredProjectEndpoint(_ endpoint: ComposeProjectEndpoint, for project: ComposeProjectSnapshot) {
+        guard endpoint.browserURL != nil else { return }
         preferredProjectEndpointKeys[project.id] = endpoint.preferenceKey
         if let data = try? JSONEncoder().encode(preferredProjectEndpointKeys) {
             defaults.set(data, forKey: Self.preferredProjectEndpointKeysKey)
@@ -763,18 +803,24 @@ final class ContainerStore: ObservableObject {
         if let refreshTask { await refreshTask.value; return }
         let task = Task {
             isRefreshing = true
-            defer { isRefreshing = false }
-            uptime = ProcessInfo.processInfo.systemUptime
-            switch mode {
-            case .projects, .containers: await reloadContainers()
-            case .ports:
-                await reloadPortListeners()
-                await reloadSocketPressure()
+            defer {
+                isRefreshing = false
+                refreshTask = nil
             }
+            uptime = ProcessInfo.processInfo.systemUptime
+            var refreshedPorts: Bool
+            repeat {
+                refreshedPorts = mode == .ports
+                if refreshedPorts {
+                    await reloadPortListeners()
+                    await reloadSocketPressure()
+                } else {
+                    await reloadContainers()
+                }
+            } while !isStopping && refreshedPorts != (mode == .ports)
         }
         refreshTask = task
         await task.value
-        refreshTask = nil
     }
 
     func stop(_ container: ContainerSummary) async {
@@ -794,7 +840,7 @@ final class ContainerStore: ObservableObject {
 
     private func reloadContainers() async {
         do {
-            allContainers = try await DockerRunner.listContainers()
+            allContainers = try await loadContainers()
             containerError = nil
         } catch {
             allContainers = []
@@ -806,7 +852,7 @@ final class ContainerStore: ObservableObject {
 
     private func reloadPortListeners() async {
         do {
-            portListeners = try await PortRunner.listListeners().sorted {
+            portListeners = try await loadPortListeners().sorted {
                 ($0.port, $0.address, $0.command, $0.pid) < ($1.port, $1.address, $1.command, $1.pid)
             }
             portError = nil
@@ -1155,8 +1201,8 @@ struct ProjectDetailHeader: View {
         if let endpoint = store.preferredEndpoint(for: project) {
             return "Open \(endpoint.browserURL?.absoluteString ?? endpoint.mappingText)."
         }
-        return project.endpoints.isEmpty
-            ? "This project does not publish a host endpoint."
+        return !project.endpoints.contains { $0.browserURL != nil }
+            ? "This project does not publish a TCP endpoint to open as HTTP."
             : "Choose the project's app endpoint first."
     }
 }
@@ -1165,12 +1211,16 @@ struct ProjectEndpointPicker: View {
     @EnvironmentObject private var store: ContainerStore
     let project: ComposeProjectSnapshot
 
+    private var appEndpoints: [ComposeProjectEndpoint] {
+        project.endpoints.filter { $0.browserURL != nil }
+    }
+
     var body: some View {
         Menu {
-            if project.endpoints.isEmpty {
-                Text("No published endpoints")
+            if appEndpoints.isEmpty {
+                Text("No published TCP endpoints")
             } else {
-                ForEach(project.endpoints) { endpoint in
+                ForEach(appEndpoints) { endpoint in
                     Button {
                         store.setPreferredProjectEndpoint(endpoint, for: project)
                     } label: {
@@ -1184,7 +1234,7 @@ struct ProjectEndpointPicker: View {
         } label: {
             Label(endpointLabel, systemImage: "network")
         }
-        .disabled(project.endpoints.isEmpty)
+        .disabled(appEndpoints.isEmpty)
     }
 
     private var endpointLabel: String {
@@ -1241,8 +1291,8 @@ struct ProjectEndpointsSection: View {
                         Button(store.preferredEndpoint(for: project)?.id == endpoint.id ? "Primary" : "Use for App") {
                             store.setPreferredProjectEndpoint(endpoint, for: project)
                         }
-                        .disabled(store.preferredEndpoint(for: project)?.id == endpoint.id)
-                        Button("Open") {
+                        .disabled(endpoint.browserURL == nil || store.preferredEndpoint(for: project)?.id == endpoint.id)
+                        Button("Open as HTTP") {
                             if let url = endpoint.browserURL { NSWorkspace.shared.open(url) }
                         }
                         .disabled(endpoint.browserURL == nil)

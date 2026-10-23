@@ -30,3 +30,30 @@ import Testing
         DockerPublishedPort(hostAddress: "::", hostPort: 3000, containerPort: 3000, transportProtocol: "tcp")
     ])
 }
+
+@Test func dockerPublishedPortParserExpandsDockersCompactRanges() {
+    // The IPv4 fields were captured from docker ps; the IPv6 range also covers remapped host ports.
+    let ports = DockerPublishedPortParser.parse(
+        "127.0.0.1:48361-48363->48361-48363/tcp, 127.0.0.1:48361->48361/udp, [::]:49361-49363->48361-48363/tcp"
+    )
+
+    #expect(ports == [
+        DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: 48361, containerPort: 48361, transportProtocol: "tcp"),
+        DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: 48362, containerPort: 48362, transportProtocol: "tcp"),
+        DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: 48363, containerPort: 48363, transportProtocol: "tcp"),
+        DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: 48361, containerPort: 48361, transportProtocol: "udp"),
+        DockerPublishedPort(hostAddress: "::", hostPort: 49361, containerPort: 48361, transportProtocol: "tcp"),
+        DockerPublishedPort(hostAddress: "::", hostPort: 49362, containerPort: 48362, transportProtocol: "tcp"),
+        DockerPublishedPort(hostAddress: "::", hostPort: 49363, containerPort: 48363, transportProtocol: "tcp")
+    ])
+}
+
+@Test func dockerPublishedPortParserRejectsInvalidOrMismatchedRanges() {
+    for mapping in [
+        "127.0.0.1:8082-8080->80-82/tcp",
+        "127.0.0.1:65535-65536->80-81/tcp",
+        "127.0.0.1:8080-8082->80-81/tcp"
+    ] {
+        #expect(DockerPublishedPortParser.parse(mapping).isEmpty)
+    }
+}
