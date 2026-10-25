@@ -961,7 +961,8 @@ struct ContentView: View {
                 Divider()
                 StatusBar()
             }
-            .navigationSplitViewColumnWidth(min: 340, ideal: 420, max: 520)
+            .frame(idealWidth: 300)
+            .navigationSplitViewColumnWidth(min: 280, ideal: 300, max: 420)
         } detail: {
             switch store.mode {
             case .projects:
@@ -977,7 +978,7 @@ struct ContentView: View {
             ToolbarItem(placement: .navigation) {
                 Picker("View", selection: $store.mode) {
                     ForEach(ReviewMode.allCases) { mode in
-                        Label(mode.label, systemImage: mode.systemImage).tag(mode)
+                        Text(mode.label).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -985,27 +986,12 @@ struct ContentView: View {
             }
 
             ToolbarItemGroup {
-                if store.mode == .containers {
-                    Picker("Scope", selection: $store.scope) {
-                        ForEach(ContainerScope.allCases) { scope in
-                            Text(scope.label).tag(scope)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    Picker("Sort", selection: $store.sortOrder) {
-                        ForEach(ContainerSortOrder.allCases) { order in
-                            Text(order.label).tag(order)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                }
-
                 Button {
                     Task { await store.refreshActive() }
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .help("Refresh the current view (⌘R)")
             }
         }
         .searchable(
@@ -1033,7 +1019,7 @@ struct ProjectSidebar: View {
     @EnvironmentObject private var store: ContainerStore
 
     var body: some View {
-        ListHeader(title: "Project Cockpit", symbol: "square.grid.2x2")
+        ListHeader(title: "Projects", symbol: "square.grid.2x2")
 
         List(selection: $store.selectedProjectID) {
             ForEach(store.filteredProjects) { project in
@@ -1091,7 +1077,7 @@ struct ProjectRow: View {
                     Label("\(project.endpoints.count) endpoint\(project.endpoints.count == 1 ? "" : "s")", systemImage: "network")
                 }
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
             }
         }
@@ -1107,17 +1093,21 @@ struct ProjectDetailView: View {
             if let project = store.selectedProject {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
-                        ProjectDetailHeader(project: project)
-                        ProjectOverview(project: project)
-                        ProjectEndpointsSection(project: project)
+                        VStack(alignment: .leading, spacing: 16) {
+                            ProjectDetailHeader(project: project)
+                            ProjectOverview(project: project)
+                        }
+
+                        Divider()
 
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Services")
-                                .font(.headline)
+                            ProjectSectionHeading(title: "Services", count: project.containerCount)
                             ForEach(project.containers, id: \.containerID) { container in
                                 ProjectServiceCard(project: project, container: container)
                             }
                         }
+
+                        ProjectEndpointsSection(project: project)
                     }
                     .padding(24)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1146,14 +1136,34 @@ struct ProjectDetailHeader: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                StatusDot(state: project.aggregateState, status: project.aggregateStatus, size: 12)
-                Text(project.name)
-                    .font(.title2.weight(.semibold))
-                    .lineLimit(1)
-                StatusPill(text: project.aggregateStatus)
-                Spacer()
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Text(project.name)
+                        .font(.title.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(project.name)
+                    Spacer(minLength: 12)
+                    Label {
+                        Text(project.aggregateStatus)
+                            .font(.callout.weight(.medium))
+                    } icon: {
+                        StatusDot(state: project.aggregateState, status: project.aggregateStatus, size: 8)
+                            .accessibilityHidden(true)
+                    }
+                    .fixedSize()
+                }
+
+                if let directory = project.workingDirectory {
+                    Label(directory, systemImage: "folder")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(directory)
+                }
             }
 
             ViewThatFits(in: .horizontal) {
@@ -1171,6 +1181,8 @@ struct ProjectDetailHeader: View {
         } label: {
             Label("Open App", systemImage: "arrow.up.forward.square")
         }
+        .buttonStyle(.borderedProminent)
+        .tint(store.preferredEndpoint(for: project) == nil ? Color.secondary : Color.accentColor)
         .disabled(store.preferredEndpoint(for: project) == nil)
         .help(openAppHelp)
 
@@ -1190,11 +1202,7 @@ struct ProjectDetailHeader: View {
             Label("Open Shell", systemImage: "terminal")
         }
         .disabled(workingDirectory == nil || isOpeningShell)
-
-        Button { Task { await store.refreshActive() } } label: {
-            Label("Refresh Project", systemImage: "arrow.clockwise")
-        }
-        .disabled(store.isRefreshing)
+        .help(workingDirectory?.path ?? "No available host working directory")
     }
 
     private var openAppHelp: String {
@@ -1247,21 +1255,36 @@ struct ProjectOverview: View {
     let project: ComposeProjectSnapshot
 
     var body: some View {
-        Grid(alignment: .leading, horizontalSpacing: 34, verticalSpacing: 8) {
-            GridRow {
-                MetadataColumn(items: [
-                    ("Services", String(project.containerCount)),
-                    ("Running", "\(project.runningCount) of \(project.containerCount)"),
-                    ("Healthy", String(project.healthyCount))
-                ])
-                MetadataColumn(items: [
-                    ("Working Directory", project.workingDirectory ?? "-"),
-                    ("Published Endpoints", String(project.endpoints.count)),
-                    ("Status", project.aggregateStatus)
-                ])
+        HStack(spacing: 16) {
+            Label("\(project.runningCount) of \(project.containerCount) running", systemImage: "shippingbox")
+
+            if project.healthyCount > 0 {
+                Label("\(project.healthyCount) healthy", systemImage: "checkmark.circle")
+            }
+
+            if project.unhealthyCount > 0 {
+                Label("\(project.unhealthyCount) unhealthy", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.red)
             }
         }
-        .padding(.vertical, 4)
+        .font(.callout)
+        .foregroundStyle(.secondary)
+    }
+}
+
+struct ProjectSectionHeading: View {
+    let title: String
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.headline)
+            Text(String(count))
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -1271,38 +1294,77 @@ struct ProjectEndpointsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Endpoints")
-                .font(.headline)
+            ProjectSectionHeading(title: "Endpoints", count: project.endpoints.count)
 
             if project.endpoints.isEmpty {
                 EmptySectionText("No host ports are published by this project.")
             } else {
-                ForEach(project.endpoints) { endpoint in
-                    HStack(spacing: 10) {
-                        Image(systemName: "network")
-                            .foregroundStyle(.blue)
-                            .frame(width: 18)
-                        Text(endpoint.serviceName)
-                            .font(.callout.weight(.medium))
-                        Text(endpoint.mappingText)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button(store.preferredEndpoint(for: project)?.id == endpoint.id ? "Primary" : "Use for App") {
-                            store.setPreferredProjectEndpoint(endpoint, for: project)
+                VStack(spacing: 0) {
+                    ForEach(project.endpoints) { endpoint in
+                        if endpoint.id != project.endpoints.first?.id {
+                            Divider()
+                                .padding(.horizontal, 12)
                         }
-                        .disabled(endpoint.browserURL == nil || store.preferredEndpoint(for: project)?.id == endpoint.id)
-                        Button("Open as HTTP") {
-                            if let url = endpoint.browserURL { NSWorkspace.shared.open(url) }
-                        }
-                        .disabled(endpoint.browserURL == nil)
+                        ProjectEndpointRow(
+                            project: project,
+                            endpoint: endpoint,
+                            isPrimary: store.preferredEndpoint(for: project)?.id == endpoint.id
+                        )
                     }
-                    .padding(10)
-                    .background(.quaternary.opacity(0.45))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
+                .background(.quaternary.opacity(0.3))
+                .clipShape(RoundedRectangle(cornerRadius: 9))
             }
         }
+    }
+}
+
+struct ProjectEndpointRow: View {
+    @EnvironmentObject private var store: ContainerStore
+    let project: ComposeProjectSnapshot
+    let endpoint: ComposeProjectEndpoint
+    let isPrimary: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "network")
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(endpoint.serviceName)
+                    .font(.callout.weight(.medium))
+                Text(endpoint.mappingText)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help("\(endpoint.serviceName) · \(endpoint.mappingText)")
+
+            if isPrimary {
+                Label("Primary", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.tint)
+                    .fixedSize()
+            } else {
+                Button("Use for App") {
+                    store.setPreferredProjectEndpoint(endpoint, for: project)
+                }
+                .disabled(endpoint.browserURL == nil)
+                .fixedSize()
+            }
+
+            Button("Open as HTTP") {
+                if let url = endpoint.browserURL { NSWorkspace.shared.open(url) }
+            }
+            .disabled(endpoint.browserURL == nil)
+            .fixedSize()
+        }
+        .padding(12)
     }
 }
 
@@ -1357,21 +1419,31 @@ struct ProjectServiceCard: View {
         } label: {
             HStack(spacing: 10) {
                 StatusDot(state: container.state, status: container.status, size: 9)
-                Text(container.displayName)
-                    .font(.body.weight(.semibold))
-                Text(container.containerName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(container.displayName)
+                        .font(.body.weight(.semibold))
+                    if container.containerName != container.displayName {
+                        Text(container.containerName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(container.containerName)
+
                 if !endpoints.isEmpty {
                     Text(endpoints.map { ":\($0.hostPort)" }.joined(separator: ", "))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 StatusPill(
                     text: container.status.isEmpty ? container.state.capitalized : container.status
                 )
+                .lineLimit(1)
+                .help(container.status.isEmpty ? container.state.capitalized : container.status)
             }
         }
         .padding(12)
@@ -1388,6 +1460,29 @@ struct ContainerSidebar: View {
 
     var body: some View {
         ListHeader(title: "Containers", symbol: "shippingbox")
+
+        HStack(spacing: 10) {
+            Picker("Scope", selection: $store.scope) {
+                ForEach(ContainerScope.allCases) { scope in
+                    Text(scope.label).tag(scope)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            Picker("Sort", selection: $store.sortOrder) {
+                ForEach(ContainerSortOrder.allCases) { order in
+                    Text(order.label).tag(order)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+            .help("Sort containers by \(store.sortOrder.label.lowercased())")
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
+        .background(.bar)
 
         List(selection: $store.selectedContainerID) {
             ForEach(store.filteredContainers) { container in
@@ -2053,24 +2148,16 @@ struct StatusBar: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .help(store.statusText)
             Spacer()
-            Text(trailingText)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+            if store.mode == .containers {
+                Text(store.scope == .running ? "Running only" : "All containers")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-    }
-
-    private var trailingText: String {
-        switch store.mode {
-        case .projects:
-            return "Project workspaces"
-        case .containers:
-            return store.scope == .running ? "Running only" : "All containers"
-        case .ports:
-            return "Listening ports"
-        }
     }
 }
 
