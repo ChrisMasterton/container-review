@@ -6,33 +6,52 @@ public struct SystemWarning: Equatable, Sendable {
 }
 
 public enum UptimeWarning {
+    public enum State: Equatable, Sendable {
+        case normal
+        case restartSoon
+        case restartNeeded
+    }
+
     /// Uptime after which we suggest restarting ahead of the TCP clock wrap.
     public static let restartSoonUptime: TimeInterval = 30 * 86_400
 
+    public static func state(uptime: TimeInterval) -> State {
+        if uptime >= SocketPressure.tcpClockWrapUptime { return .restartNeeded }
+        return uptime >= restartSoonUptime ? .restartSoon : .normal
+    }
+
     public static func warning(uptime: TimeInterval, now: Date) -> SystemWarning? {
         let days = Int(uptime / 86_400)
-        if uptime >= SocketPressure.tcpClockWrapUptime {
+        switch state(uptime: uptime) {
+        case .normal:
+            return nil
+        case .restartNeeded:
             return SystemWarning(
                 title: "Restart needed",
                 message: "This Mac has been up \(days) days, past the 49.7 days when macOS's TCP clock "
                     + "wraps. TIME_WAIT sockets can stop expiring until the next restart, which slowly "
                     + "uses up ports. Restart the Mac to reset it."
             )
+        case .restartSoon:
+            let wrapDate = now.addingTimeInterval(SocketPressure.tcpClockWrapUptime - uptime)
+            return SystemWarning(
+                title: "Restart soon",
+                message: "This Mac has been up \(days) days. At 49.7 days, macOS's TCP clock wraps and "
+                    + "TIME_WAIT sockets can stop expiring until the next restart, which slowly uses up "
+                    + "ports. Restart before \(wrapDate.formatted(date: .abbreviated, time: .shortened)) "
+                    + "to avoid it."
+            )
         }
-        guard uptime >= restartSoonUptime else { return nil }
-        let wrapDate = now.addingTimeInterval(SocketPressure.tcpClockWrapUptime - uptime)
-        return SystemWarning(
-            title: "Restart soon",
-            message: "This Mac has been up \(days) days. At 49.7 days, macOS's TCP clock wraps and "
-                + "TIME_WAIT sockets can stop expiring until the next restart, which slowly uses up "
-                + "ports. Restart before \(wrapDate.formatted(date: .abbreviated, time: .shortened)) "
-                + "to avoid it."
-        )
     }
 }
 
 /// TIME_WAIT sockets holding ephemeral ports, grouped by local address.
 public struct SocketPressure: Equatable, Sendable {
+    public enum State: Equatable, Sendable {
+        case normal
+        case portPressure
+    }
+
     /// macOS keeps its TCP clock as a 32-bit millisecond counter, which wraps after about 49.7 days
     /// of uptime. After the wrap, TIME_WAIT sockets can stop expiring until the Mac restarts.
     public static let tcpClockWrapUptime: TimeInterval = 4_294_967.296
@@ -63,9 +82,11 @@ public struct SocketPressure: Equatable, Sendable {
         Double(busiestLocalAddress?.count ?? 0) / Double(ephemeralPorts.count)
     }
 
-    public var needsWarning: Bool {
-        isPastTCPClockWrap && busiestFraction >= Self.highTimeWaitFraction
+    public var state: State {
+        isPastTCPClockWrap && busiestFraction >= Self.highTimeWaitFraction ? .portPressure : .normal
     }
+
+    public var needsWarning: Bool { state == .portPressure }
 
     public var warning: SystemWarning? {
         guard needsWarning, let busiest = busiestLocalAddress else { return nil }

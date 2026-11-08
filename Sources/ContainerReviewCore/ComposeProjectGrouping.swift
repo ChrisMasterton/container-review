@@ -40,12 +40,14 @@ public struct ProjectContainerSnapshot: Equatable, Sendable {
     }
 
     public var isHealthy: Bool {
-        !isUnhealthy && status.localizedCaseInsensitiveContains("healthy")
+        healthState == .healthy
     }
 
     public var isUnhealthy: Bool {
-        status.localizedCaseInsensitiveContains("unhealthy")
+        healthState == .unhealthy
     }
+
+    public var healthState: ContainerHealthState { ContainerHealthState(status: status) }
 }
 
 public struct ComposeProjectEndpoint: Identifiable, Equatable, Sendable {

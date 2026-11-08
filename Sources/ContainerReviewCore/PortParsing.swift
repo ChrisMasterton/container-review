@@ -1,6 +1,6 @@
 import Foundation
 
-public struct LsofListener: Identifiable, Equatable {
+public struct LsofListener: Identifiable, Equatable, Sendable {
     public var id: String { "\(pid)-\(fileDescriptor)-\(address)-\(port)" }
 
     public let command: String

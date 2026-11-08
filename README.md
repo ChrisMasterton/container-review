@@ -146,6 +146,58 @@ logs, and actions bound to that ID; list selection must never retarget an
 in-flight command. Command failures and malformed Docker records must remain
 visible errors, not empty successful results.
 
+### Explicit State Models
+
+`ContainerStore.swift` owns the inventory, selections, refresh/stop coordination,
+alerts, and saved endpoint preferences. `ContainerInspection.swift` owns details,
+logs, and following for one immutable container ID. Their optional values and
+boolean UI properties are projections of the state models, rather than additional
+mutable flags.
+
+| ID | Workflow | Model and current transitions |
+| --- | --- | --- |
+| M01 | List polling | `PollingLoop`: refreshing → waiting 4 seconds → refreshing; task cancellation stops the loop. |
+| M02 | Shared refresh | `ActiveRefreshState`: idle → scheduled(task) → refreshing(source, task) → idle. Concurrent requests await that task; a different active data source queues the next pass. |
+| M03 | Container inventory | `LoadState<[ContainerSummary]>`: settled → loading(previous outcome) → settled(value/error). Projects and Containers share this inventory. |
+| M04 | Listener inventory | `LoadState<[LsofListener]>`, independent of the pressure measurement. |
+| M05 | Socket pressure | `LoadState<SocketPressure>`, loaded after listeners during a Ports refresh. |
+| M06 | Container details | `DetailRefreshState`: idle → loading → idle, or loading → reloadPending → loading. Pending refreshes discard the superseded outcome. |
+| M07 | Log tail | `LogRefreshState`: idle → loading(tail) → idle. If the current tail differs at completion, discard the outcome and load the latest tail. Same-tail duplicate requests return immediately. |
+| M08 | Log following | `LogFollowingState`: off ↔ following. Each following task uses `PollingLoop` with a 2-second wait after refresh completion. |
+| M09 | Project log disclosure | `LogDisclosureState`: collapsed ↔ expanded. Every expansion requests a bounded 100-line tail. |
+| M10 | Stop container | `ContainerStopState`: idle → waitingForRefresh → stopping → verifying → reloading → idle. Command/verification errors present the action alert and release the stop gate. |
+| M11 | Open shell | `ShellLaunchState`: idle → opening(directory) → idle. Directory availability is derived; duplicate launches are rejected while opening. Both headers use this model. |
+| M12 | Action alert | `ActionAlertState`: dismissed → presented(message) → dismissed. A later failure replaces the message. |
+| M13 | Command execution | `CommandExecution`: prepared → running → exited → completed, with a separate launchFailed outcome. Output streams drain concurrently before completion. |
+| M14–M16 | Project/container/listener selection | Separate `SelectionState<String>` instances: none ↔ selected(id). Snapshot reconciliation clears missing IDs; container scope also reconciles container selection. Search does not reconcile selection. |
+| M17 | Saved app endpoint | `ProjectEndpointPreferences` handles choice and persistence. `ProjectEndpointResolution` derives unavailable, needsChoice, or resolved(saved/legacy/automatic) from the current project snapshot. |
+
+Behavioral details preserved by these transitions:
+
+- Loading retains the last value or error until a current request completes.
+  A failed load clears its previous value; a successful empty result clears its error.
+- Stopping blocks new refreshes and waits for an older snapshot to finish. The
+  successful stop reloads containers even if the user switches to Ports. It changes
+  scope to All only if the stopped container is still selected after verification.
+- The refresh indicator belongs to `refreshActive`; the stop workflow's final
+  inventory reload does not turn it on. Failure of that reload is a list error,
+  separate from a failed stop or failed verification.
+- Cancelling a polling/view task does not terminate a detached subprocess. No
+  timeout or new subprocess cancellation policy is introduced.
+- Endpoint preference keys and their JSON persistence format remain compatible.
+  A missing saved binding keeps its key, can fall back to a sole eligible endpoint,
+  and resolves again if the saved binding returns.
+
+Presentation is derived through `ListPresentationState`, `SystemWarningState`,
+the core container/project status enums, and the uptime/pressure states. Docker
+continues to own container runtime transitions. The existing navigation, scope,
+and sort enums remain the UI's explicit choices.
+
+`swift test` covers refresh coalescing and view switches, stop ordering and target
+identity, stale completions, cancellation, failure/retry behavior, selection
+reconciliation, endpoint restoration, output draining, and status precedence.
+The live Docker lifecycle test remains opt-in as described above.
+
 The generated build products live under `.build/` and are intentionally ignored
 by git. Local release zips live under `dist/`, which is also ignored.
 

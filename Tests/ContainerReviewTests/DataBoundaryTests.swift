@@ -43,3 +43,20 @@ import Testing
     #expect(first.url?.absoluteString == "http://[::1]:8080")
     #expect(PortMapping(containerPort: "53/udp", host: "127.0.0.1", hostPort: "5353").url == nil)
 }
+
+@Test(.timeLimit(.minutes(1))) func cancellingACommandCallerStillReturnsTheCommandOutcome() async throws {
+    let command = Task {
+        try await ToolRunner.run("/bin/sh", arguments: ["-c", "echo completed; echo diagnostic >&2; exit 7"])
+    }
+    command.cancel()
+    let output = try await command.value
+    #expect(output.stdout == "completed\n")
+    #expect(output.stderr == "diagnostic\n")
+    #expect(output.exitStatus == 7)
+}
+
+@Test func processLaunchFailuresRemainThrownErrors() async {
+    await #expect(throws: (any Error).self) {
+        try await ToolRunner.run("/container-review-does-not-exist", arguments: [])
+    }
+}

@@ -2,7 +2,7 @@ import AppKit
 import ContainerReviewCore
 import SwiftUI
 
-struct ContainerSummary: Identifiable, Equatable {
+struct ContainerSummary: Identifiable, Equatable, Sendable {
     let id: String
     var shortID: String { String(id.prefix(12)) }
     let name: String
@@ -110,7 +110,7 @@ struct DockerPSRecord: Decodable {
     }
 }
 
-struct ContainerDetail: Equatable {
+struct ContainerDetail: Equatable, Sendable {
     let fullID: String
     let image: String
     let imageID: String
@@ -146,7 +146,7 @@ struct ContainerDetail: Equatable {
     }
 }
 
-struct PortMapping: Identifiable, Equatable {
+struct PortMapping: Identifiable, Equatable, Sendable {
     var id: String { "\(containerPort)-\(host)-\(hostPort)" }
     let containerPort: String
     let host: String
@@ -174,13 +174,13 @@ extension LsofListener {
     var url: URL? { LocalHTTPURL.make(host: address, port: port) }
 }
 
-struct MountInfo: Identifiable, Equatable {
+struct MountInfo: Identifiable, Equatable, Sendable {
     var id: String { destination }
     let source: String
     let destination: String
 }
 
-struct NetworkInfo: Identifiable, Equatable {
+struct NetworkInfo: Identifiable, Equatable, Sendable {
     var id: String { name }
     let name: String
     let ipAddress: String
@@ -427,27 +427,13 @@ enum ToolRunner {
 
     static func run(_ executable: String, arguments: [String], mergeOutput: Bool = false) async throws -> CommandOutput {
         try await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            let isAbsolute = executable.hasPrefix("/")
-            process.executableURL = URL(fileURLWithPath: isAbsolute ? executable : "/usr/bin/env")
-            process.arguments = isAbsolute ? arguments : [executable] + arguments
-
-            let stdout = Pipe()
-            let stderr = mergeOutput ? nil : Pipe()
-            process.standardOutput = stdout
-            process.standardError = stderr ?? stdout
-            try process.run()
-
-            let outputReader = stdout.fileHandleForReading
-            let errorReader = stderr?.fileHandleForReading
+            var execution = CommandExecution(executable: executable, arguments: arguments, mergeOutput: mergeOutput)
+            let (outputReader, errorReader) = try execution.launch()
             async let outputData = Task.detached { outputReader.readDataToEndOfFile() }.value
             async let errorData = Task.detached { errorReader?.readDataToEndOfFile() ?? Data() }.value
-            process.waitUntilExit()
-            return await CommandOutput(
-                stdout: String(decoding: outputData, as: UTF8.self),
-                stderr: String(decoding: errorData, as: UTF8.self),
-                exitStatus: process.terminationStatus
-            )
+            execution.waitForExit()
+            let streams = await (outputData, errorData)
+            return execution.complete(stdout: streams.0, stderr: streams.1)
         }.value
     }
 }
@@ -493,9 +479,12 @@ enum DockerRunner {
         return try output.checked(command: "docker logs")
     }
 
-    static func stop(id: String) async throws -> ContainerDetail {
+    static func sendStop(id: String) async throws {
         let output = try await ToolRunner.run(docker, arguments: ["stop", id])
         _ = try output.checked(command: "docker stop")
+    }
+
+    static func verifyStopped(id: String) async throws -> ContainerDetail {
         let detail = try await inspect(id: id)
         if detail.isRunning {
             throw CommandError.commandFailed(
@@ -546,362 +535,6 @@ enum PortRunner {
     }
 }
 
-@MainActor
-final class ContainerInspection: ObservableObject {
-    let id: String
-    @Published private(set) var detail: ContainerDetail?
-    @Published private(set) var detailError: String?
-    @Published private(set) var logs = ""
-    @Published private(set) var logsError: String?
-    @Published private(set) var isLoadingDetail = false
-    @Published private(set) var isLoadingLogs = false
-    @Published var followLogs = false
-    @Published var tailLines = 200
-    private let loadLogs: (String, Int) async throws -> String
-    private let loadDetails: (String) async throws -> ContainerDetail
-    private var detailRefreshRequested = false
-
-    init(
-        id: String,
-        tailLines: Int = 200,
-        loadLogs: @escaping (String, Int) async throws -> String = { try await DockerRunner.logs(id: $0, tailLines: $1) },
-        loadDetails: @escaping (String) async throws -> ContainerDetail = { try await DockerRunner.inspect(id: $0) }
-    ) {
-        self.id = id
-        self.tailLines = tailLines
-        self.loadLogs = loadLogs
-        self.loadDetails = loadDetails
-    }
-
-    var workingDirectory: URL? {
-        guard let path = WorkingDirectoryPath.normalized(from: detail?.workingDirectory) else { return nil }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else { return nil }
-        return URL(fileURLWithPath: path, isDirectory: true)
-    }
-
-    func refreshDetails() async {
-        detailRefreshRequested = true
-        guard !isLoadingDetail else { return }
-        isLoadingDetail = true
-        defer { isLoadingDetail = false }
-        repeat {
-            detailRefreshRequested = false
-            do {
-                let loadedDetail = try await loadDetails(id)
-                if !detailRefreshRequested {
-                    detail = loadedDetail
-                    detailError = nil
-                }
-            } catch {
-                if !detailRefreshRequested {
-                    detail = nil
-                    detailError = error.localizedDescription
-                }
-            }
-        } while detailRefreshRequested
-    }
-
-    func refreshLogs() async {
-        guard !isLoadingLogs else { return }
-        isLoadingLogs = true
-        defer { isLoadingLogs = false }
-        var requestedTail: Int
-        repeat {
-            requestedTail = tailLines
-            do {
-                let output = try await loadLogs(id, requestedTail)
-                if requestedTail == tailLines {
-                    logs = output
-                    logsError = nil
-                }
-            } catch {
-                if requestedTail == tailLines {
-                    logs = ""
-                    logsError = error.localizedDescription
-                }
-            }
-            // A new SwiftUI task may already have been coalesced into this request.
-        } while requestedTail != tailLines
-    }
-}
-
-@MainActor
-final class ContainerStore: ObservableObject {
-    @Published var mode: ReviewMode = .projects
-    @Published var selectedProjectID: String?
-    @Published var projectQuery = ""
-    @Published private(set) var preferredProjectEndpointKeys: [String: String] = [:]
-    @Published private var allContainers: [ContainerSummary] = []
-    @Published var selectedContainerID: String?
-    @Published private(set) var portListeners: [LsofListener] = []
-    @Published var selectedPortID: String?
-    @Published private(set) var socketPressure: SocketPressure?
-    @Published private(set) var uptime = ProcessInfo.processInfo.systemUptime
-    @Published private(set) var containerError: String?
-    @Published private(set) var portError: String?
-    @Published private(set) var socketPressureError: String?
-    @Published private(set) var isRefreshing = false
-    @Published private(set) var isStopping = false
-    @Published var actionError: String?
-    @Published var sortOrder: ContainerSortOrder = .project
-    @Published var scope: ContainerScope = .running {
-        didSet { reconcileContainerSelection() }
-    }
-    @Published var query = ""
-    @Published var portQuery = ""
-    private var refreshTask: Task<Void, Never>?
-
-    private let defaults: UserDefaults
-    private let loadContainers: () async throws -> [ContainerSummary]
-    private let loadPortListeners: () async throws -> [LsofListener]
-    private static let preferredProjectEndpointKeysKey = "preferredProjectEndpointKeys"
-
-    init(
-        defaults: UserDefaults = .standard,
-        loadContainers: @escaping () async throws -> [ContainerSummary] = { try await DockerRunner.listContainers() },
-        loadPortListeners: @escaping () async throws -> [LsofListener] = { try await PortRunner.listListeners() }
-    ) {
-        self.defaults = defaults
-        self.loadContainers = loadContainers
-        self.loadPortListeners = loadPortListeners
-        if let data = defaults.data(forKey: Self.preferredProjectEndpointKeysKey),
-           let saved = try? JSONDecoder().decode([String: String].self, from: data) {
-            preferredProjectEndpointKeys = saved
-        }
-    }
-
-    var projects: [ComposeProjectSnapshot] {
-        ComposeProjectGrouping.group(allContainers.map(\.projectSnapshot))
-    }
-
-    var selectedProject: ComposeProjectSnapshot? {
-        projects.first { $0.id == selectedProjectID }
-    }
-
-    var filteredProjects: [ComposeProjectSnapshot] {
-        let trimmedQuery = projectQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQuery.isEmpty else { return projects }
-        return projects.filter { project in
-            [project.name, project.workingDirectory ?? ""]
-                .contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
-                || project.containers.contains { container in
-                    [container.displayName, container.containerName, container.status]
-                        .contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
-                }
-        }
-    }
-
-    func preferredEndpoint(for project: ComposeProjectSnapshot) -> ComposeProjectEndpoint? {
-        let endpoints = project.endpoints.filter { $0.browserURL != nil }
-        if let preferredKey = preferredProjectEndpointKeys[project.id] {
-            if let endpoint = endpoints.first(where: { $0.preferenceKey == preferredKey }) { return endpoint }
-            let legacyMatches = endpoints.filter { $0.legacyPreferenceKey == preferredKey }
-            if legacyMatches.count == 1 { return legacyMatches.first }
-        }
-        return endpoints.count == 1 ? endpoints.first : nil
-    }
-
-    func setPreferredProjectEndpoint(_ endpoint: ComposeProjectEndpoint, for project: ComposeProjectSnapshot) {
-        guard endpoint.browserURL != nil else { return }
-        preferredProjectEndpointKeys[project.id] = endpoint.preferenceKey
-        if let data = try? JSONEncoder().encode(preferredProjectEndpointKeys) {
-            defaults.set(data, forKey: Self.preferredProjectEndpointKeysKey)
-        }
-    }
-
-    var containers: [ContainerSummary] {
-        sorted(scope == .all ? allContainers : allContainers.filter(\.isRunning))
-    }
-
-    var selectedContainer: ContainerSummary? {
-        containers.first { $0.id == selectedContainerID }
-    }
-
-    var selectedPort: LsofListener? {
-        portListeners.first { $0.id == selectedPortID }
-    }
-
-    /// The Ports view's measured TIME_WAIT pressure is more specific than the uptime alone.
-    var systemWarning: SystemWarning? {
-        if mode == .ports, let warning = socketPressure?.warning { return warning }
-        return UptimeWarning.warning(uptime: uptime, now: Date())
-    }
-
-    var hiddenNonRunningContainerCount: Int {
-        allContainers.filter { !$0.isRunning }.count
-    }
-
-    var statusText: String {
-        switch mode {
-        case .projects:
-            let composeCount = projects.filter { !$0.isStandalone }.count
-            let runningCount = projects.reduce(0) { $0 + $1.runningCount }
-            return containerError ?? "\(composeCount) projects · \(allContainers.count) containers · \(runningCount) running"
-        case .containers:
-            if containerError == nil, !containers.isEmpty, filteredContainers.isEmpty { return "No matches" }
-            return containerError ?? ContainerListPresentation.statusText(
-                visibleCount: filteredContainers.count,
-                isRunningScope: scope == .running,
-                hiddenNonRunningCount: hiddenNonRunningContainerCount
-            )
-        case .ports:
-            let count = filteredPortListeners.count
-            return portError ?? "\(count) listener\(count == 1 ? "" : "s") shown"
-        }
-    }
-
-    var filteredContainers: [ContainerSummary] {
-        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQuery.isEmpty else { return containers }
-        return containers.filter { container in
-            [
-                container.displayName,
-                container.image,
-                container.projectServiceText,
-                container.ports,
-                container.status
-            ].contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
-        }
-    }
-
-    var filteredPortListeners: [LsofListener] {
-        let trimmedQuery = portQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQuery.isEmpty else { return portListeners }
-        return portListeners.filter { listener in
-            [
-                String(listener.port),
-                listener.command,
-                listener.pidText,
-                listener.user,
-                listener.addressText
-            ].contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
-        }
-    }
-
-    var emptyListTitle: String {
-        ContainerListPresentation.emptyTitle(
-            hasVisibleContainers: !containers.isEmpty,
-            isRunningScope: scope == .running
-        )
-    }
-
-    var emptyListDescription: String {
-        ContainerListPresentation.emptyDescription(
-            hasVisibleContainers: !containers.isEmpty,
-            isRunningScope: scope == .running,
-            hiddenNonRunningCount: hiddenNonRunningContainerCount
-        )
-    }
-
-    var canShowHiddenContainers: Bool {
-        scope == .running && containers.isEmpty && hiddenNonRunningContainerCount > 0
-    }
-
-    func refreshActive() async {
-        guard !isStopping else { return }
-        if let refreshTask { await refreshTask.value; return }
-        let task = Task {
-            isRefreshing = true
-            defer {
-                isRefreshing = false
-                refreshTask = nil
-            }
-            uptime = ProcessInfo.processInfo.systemUptime
-            var refreshedPorts: Bool
-            repeat {
-                refreshedPorts = mode == .ports
-                if refreshedPorts {
-                    await reloadPortListeners()
-                    await reloadSocketPressure()
-                } else {
-                    await reloadContainers()
-                }
-            } while !isStopping && refreshedPorts != (mode == .ports)
-        }
-        refreshTask = task
-        await task.value
-    }
-
-    func stop(_ container: ContainerSummary) async {
-        guard !isStopping else { return }
-        isStopping = true
-        defer { isStopping = false }
-        // Finish any older snapshot before stopping; refresh the verified result afterward.
-        await refreshTask?.value
-        do {
-            _ = try await DockerRunner.stop(id: container.id)
-            if selectedContainerID == container.id { scope = .all }
-            await reloadContainers()
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func reloadContainers() async {
-        do {
-            allContainers = try await loadContainers()
-            containerError = nil
-        } catch {
-            allContainers = []
-            containerError = error.localizedDescription
-        }
-        reconcileContainerSelection()
-        if !projects.contains(where: { $0.id == selectedProjectID }) { selectedProjectID = nil }
-    }
-
-    private func reloadPortListeners() async {
-        do {
-            portListeners = try await loadPortListeners().sorted {
-                ($0.port, $0.address, $0.command, $0.pid) < ($1.port, $1.address, $1.command, $1.pid)
-            }
-            portError = nil
-            if !portListeners.contains(where: { $0.id == selectedPortID }) { selectedPortID = nil }
-        } catch {
-            portListeners = []
-            selectedPortID = nil
-            portError = error.localizedDescription
-        }
-    }
-
-    private func reloadSocketPressure() async {
-        do {
-            socketPressure = try await PortRunner.socketPressure()
-            socketPressureError = nil
-        } catch {
-            socketPressure = nil
-            socketPressureError = error.localizedDescription
-        }
-    }
-
-    private func reconcileContainerSelection() {
-        if !containers.contains(where: { $0.id == selectedContainerID }) { selectedContainerID = nil }
-    }
-
-    private func sorted(_ values: [ContainerSummary]) -> [ContainerSummary] {
-        values.sorted { lhs, rhs in
-            switch sortOrder {
-            case .name:
-                compare(lhs.displayName, rhs.displayName)
-            case .project:
-                compare(lhs.projectServiceText, rhs.projectServiceText) || (
-                    lhs.projectServiceText == rhs.projectServiceText &&
-                    compare(lhs.displayName, rhs.displayName)
-                )
-            case .image:
-                compare(lhs.image, rhs.image) || (
-                    lhs.image == rhs.image &&
-                    compare(lhs.displayName, rhs.displayName)
-                )
-            }
-        }
-    }
-
-    private func compare(_ lhs: String, _ rhs: String) -> Bool {
-        lhs.localizedStandardCompare(rhs) == .orderedAscending
-    }
-}
-
 struct ContentView: View {
     @EnvironmentObject private var store: ContainerStore
 
@@ -938,7 +571,7 @@ struct ContentView: View {
     private var actionErrorPresented: Binding<Bool> {
         Binding(
             get: { store.actionError != nil },
-            set: { if !$0 { store.actionError = nil } }
+            set: { if !$0 { store.dismissActionError() } }
         )
     }
 
@@ -1001,16 +634,13 @@ struct ContentView: View {
         )
         .alert("Action Failed", isPresented: actionErrorPresented) {
             Button("OK", role: .cancel) {
-                store.actionError = nil
+                store.dismissActionError()
             }
         } message: {
             Text(store.actionError ?? "")
         }
         .task(id: store.mode) {
-            while !Task.isCancelled {
-                await store.refreshActive()
-                do { try await Task.sleep(for: .seconds(4)) } catch { return }
-            }
+            await PollingLoop.run(every: .seconds(4)) { await store.refreshActive() }
         }
     }
 }
@@ -1030,11 +660,12 @@ struct ProjectSidebar: View {
         }
         .listStyle(.sidebar)
         .overlay {
-            if let error = store.containerError {
+            switch store.projectListState {
+            case let .failure(error):
                 ContentUnavailableView("Docker Unavailable", systemImage: "exclamationmark.triangle", description: Text(error))
-            } else if store.isRefreshing && store.projects.isEmpty {
+            case .loading:
                 ProgressView("Loading projects…")
-            } else if store.filteredProjects.isEmpty {
+            case .empty, .noMatches:
                 ContentUnavailableView(
                     store.projects.isEmpty ? "No Docker Projects" : "No Matches",
                     systemImage: "square.grid.2x2",
@@ -1042,6 +673,8 @@ struct ProjectSidebar: View {
                         ? "Docker did not report any Compose projects or standalone containers."
                         : "Try a different filter.")
                 )
+            case .content:
+                EmptyView()
             }
         }
     }
@@ -1126,7 +759,7 @@ struct ProjectDetailView: View {
 struct ProjectDetailHeader: View {
     @EnvironmentObject private var store: ContainerStore
     let project: ComposeProjectSnapshot
-    @State private var isOpeningShell = false
+    @State private var shellLaunch: ShellLaunchState = .idle
 
     private var workingDirectory: URL? {
         guard let path = WorkingDirectoryPath.normalized(from: project.workingDirectory) else { return nil }
@@ -1189,29 +822,30 @@ struct ProjectDetailHeader: View {
         ProjectEndpointPicker(project: project)
 
         Button {
-            guard let directory = workingDirectory else { return }
-            isOpeningShell = true
+            guard let directory = shellLaunch.request(directory: workingDirectory) else { return }
             Task {
-                defer { isOpeningShell = false }
+                defer { shellLaunch.finish() }
                 do {
                     let output = try await ToolRunner.run("/usr/bin/osascript", arguments: GhosttyLaunchCommand.arguments(workingDirectory: directory.path))
                     _ = try output.checked(command: "Open Ghostty")
-                } catch { store.actionError = error.localizedDescription }
+                } catch { store.reportActionError(error) }
             }
         } label: {
             Label("Open Shell", systemImage: "terminal")
         }
-        .disabled(workingDirectory == nil || isOpeningShell)
+        .disabled(!shellLaunch.canOpen(workingDirectory))
         .help(workingDirectory?.path ?? "No available host working directory")
     }
 
     private var openAppHelp: String {
-        if let endpoint = store.preferredEndpoint(for: project) {
+        switch store.endpointResolution(for: project) {
+        case let .resolved(endpoint, _):
             return "Open \(endpoint.browserURL?.absoluteString ?? endpoint.mappingText)."
+        case .unavailable:
+            return "This project does not publish a TCP endpoint to open as HTTP."
+        case .needsChoice:
+            return "Choose the project's app endpoint first."
         }
-        return !project.endpoints.contains { $0.browserURL != nil }
-            ? "This project does not publish a TCP endpoint to open as HTTP."
-            : "Choose the project's app endpoint first."
     }
 }
 
@@ -1371,7 +1005,7 @@ struct ProjectEndpointRow: View {
 struct ProjectServiceCard: View {
     let project: ComposeProjectSnapshot
     let container: ProjectContainerSnapshot
-    @State private var logsExpanded = false
+    @State private var logDisclosure: LogDisclosureState = .collapsed
     @StateObject private var inspection: ContainerInspection
 
     init(project: ComposeProjectSnapshot, container: ProjectContainerSnapshot) {
@@ -1385,7 +1019,10 @@ struct ProjectServiceCard: View {
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $logsExpanded) {
+        DisclosureGroup(isExpanded: Binding(
+            get: { logDisclosure.isExpanded },
+            set: { logDisclosure.setExpanded($0) }
+        )) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Last 100 log lines")
@@ -1449,8 +1086,8 @@ struct ProjectServiceCard: View {
         .padding(12)
         .background(.quaternary.opacity(0.35))
         .clipShape(RoundedRectangle(cornerRadius: 9))
-        .task(id: logsExpanded) {
-            if logsExpanded { await inspection.refreshLogs() }
+        .task(id: logDisclosure) {
+            if logDisclosure.isExpanded { await inspection.refreshLogs() }
         }
     }
 }
@@ -1492,11 +1129,12 @@ struct ContainerSidebar: View {
         }
         .listStyle(.sidebar)
         .overlay {
-            if let error = store.containerError {
+            switch store.containerListState {
+            case let .failure(error):
                 ContentUnavailableView("Docker Unavailable", systemImage: "exclamationmark.triangle", description: Text(error))
-            } else if store.isRefreshing && store.containers.isEmpty {
+            case .loading:
                 ProgressView("Loading containers…")
-            } else if store.filteredContainers.isEmpty {
+            case .empty, .noMatches:
                 ContentUnavailableView {
                     Label(store.emptyListTitle, systemImage: "shippingbox")
                 } description: {
@@ -1508,6 +1146,8 @@ struct ContainerSidebar: View {
                         }
                     }
                 }
+            case .content:
+                EmptyView()
             }
         }
     }
@@ -1536,16 +1176,19 @@ struct PortSidebar: View {
         }
         .listStyle(.sidebar)
         .overlay {
-            if let error = store.portError {
+            switch store.portListState {
+            case let .failure(error):
                 ContentUnavailableView("Ports Unavailable", systemImage: "exclamationmark.triangle", description: Text(error))
-            } else if store.isRefreshing && store.portListeners.isEmpty {
+            case .loading:
                 ProgressView("Loading listeners…")
-            } else if store.filteredPortListeners.isEmpty {
+            case .empty, .noMatches:
                 ContentUnavailableView(
                     store.portListeners.isEmpty ? "No Listening Ports" : "No Matches",
                     systemImage: "network",
                     description: Text(store.portListeners.isEmpty ? "No TCP listeners were reported by the OS." : "Try a different filter.")
                 )
+            case .content:
+                EmptyView()
             }
         }
     }
@@ -1795,7 +1438,7 @@ struct DetailHeader: View {
     @EnvironmentObject private var store: ContainerStore
     let container: ContainerSummary
     @ObservedObject var inspection: ContainerInspection
-    @State private var isOpeningShell = false
+    @State private var shellLaunch: ShellLaunchState = .idle
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1818,17 +1461,16 @@ struct DetailHeader: View {
                 }
                 .disabled(inspection.detail?.ports.contains { $0.url != nil } != true)
                 Button("Open Shell") {
-                    guard let directory = inspection.workingDirectory else { return }
-                    isOpeningShell = true
+                    guard let directory = shellLaunch.request(directory: inspection.workingDirectory) else { return }
                     Task {
-                        defer { isOpeningShell = false }
+                        defer { shellLaunch.finish() }
                         do {
                             let output = try await ToolRunner.run("/usr/bin/osascript", arguments: GhosttyLaunchCommand.arguments(workingDirectory: directory.path))
                             _ = try output.checked(command: "Open Ghostty")
-                        } catch { store.actionError = error.localizedDescription }
+                        } catch { store.reportActionError(error) }
                     }
                 }
-                .disabled(inspection.workingDirectory == nil || isOpeningShell)
+                .disabled(!shellLaunch.canOpen(inspection.workingDirectory))
                 .help(inspection.workingDirectory?.path ?? "No available host working directory")
             }
             HStack(spacing: 10) {
@@ -2050,12 +1692,9 @@ struct LogsSection: View {
             .font(.caption)
             .foregroundStyle(.secondary)
         }
-        .task(id: inspection.followLogs) {
+        .task(id: inspection.followingState) {
             guard inspection.followLogs else { return }
-            while !Task.isCancelled {
-                await inspection.refreshLogs()
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
-            }
+            await PollingLoop.run(every: .seconds(2)) { await inspection.refreshLogs() }
         }
         .task(id: inspection.tailLines) { await inspection.refreshLogs() }
     }
@@ -2063,17 +1702,11 @@ struct LogsSection: View {
 
 extension ComposeProjectSnapshot {
     var aggregateState: String {
-        if runningCount == containerCount, containerCount > 0 { return "running" }
-        if runningCount == 0 { return "exited" }
-        return "partial"
+        runtimeState.rawValue
     }
 
     var aggregateStatus: String {
-        if unhealthyCount > 0 { return "Unhealthy" }
-        if runningCount == 0 { return "Stopped" }
-        if runningCount < containerCount { return "Needs Attention" }
-        if healthyCount > 0 { return "Healthy" }
-        return "Running"
+        statusState.rawValue
     }
 
     var runningSummary: String {
@@ -2119,19 +1752,12 @@ struct StatusDot: View {
     }
 
     private var color: Color {
-        if status.localizedCaseInsensitiveContains("unhealthy") {
-            return .red
+        switch ContainerIndicatorState(state: state, status: status) {
+        case .unhealthy: .red
+        case .healthy, .running: .green
+        case .exited: .secondary
+        case .other: .orange
         }
-        if status.localizedCaseInsensitiveContains("healthy") {
-            return .green
-        }
-        if state == "running" {
-            return .green
-        }
-        if state.localizedCaseInsensitiveContains("exited") {
-            return .secondary
-        }
-        return .orange
     }
 
     private var accessibilityText: String {

@@ -91,3 +91,36 @@ func previouslySavedLoopbackChoiceIsPreservedWhenUnambiguous(host: String) throw
     #expect(store.preferredEndpoint(for: project)?.hostPort == 8081)
     #expect(store.preferredEndpoint(for: project)?.browserURL?.host == host)
 }
+
+@Test @MainActor func endpointChoiceSurvivesMissingBindingsAndContainerRecreation() throws {
+    let suite = "container-review-test-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    func project(id: String, ports: [(host: Int, container: Int)]) throws -> ComposeProjectSnapshot {
+        try #require(ComposeProjectGrouping.group([
+            ProjectContainerSnapshot(
+                containerID: id, containerName: id, projectName: "Example", serviceName: "web",
+                workingDirectory: "/tmp/example", state: "running", status: "Up",
+                publishedPorts: ports.map {
+                    DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: $0.host,
+                                        containerPort: $0.container, transportProtocol: "tcp")
+                }
+            )
+        ]).first)
+    }
+    let original = try project(id: "original", ports: [(8080, 80), (8081, 81)])
+    let store = ContainerStore(defaults: defaults)
+    store.setPreferredProjectEndpoint(original.endpoints[1], for: original)
+    let savedKey = store.preferredProjectEndpointKeys[original.id]
+
+    let missing = try project(id: "replacement", ports: [(9080, 80), (9082, 82)])
+    #expect(store.preferredEndpoint(for: missing) == nil)
+    let fallback = try project(id: "replacement", ports: [(9080, 80)])
+    #expect(store.preferredEndpoint(for: fallback)?.hostPort == 9080)
+    #expect(store.preferredProjectEndpointKeys[original.id] == savedKey)
+
+    let restored = try project(id: "replacement", ports: [(9080, 80), (9081, 81)])
+    let reopened = ContainerStore(defaults: defaults)
+    #expect(reopened.preferredEndpoint(for: restored)?.hostPort == 9081)
+    #expect(reopened.preferredEndpoint(for: restored)?.containerID == "replacement")
+}
