@@ -444,7 +444,10 @@ enum DockerRunner {
     }
 
     static func listContainers() async throws -> [ContainerSummary] {
-        let output = try await ToolRunner.run(docker, arguments: ["ps", "--all", "--no-trunc", "--format", "{{json .}}"])
+        // The JSON template implicitly requests container size calculations.
+        let output = try await ToolRunner.run(docker, arguments: [
+            "ps", "--all", "--no-trunc", "--size=false", "--format", "{{json .}}"
+        ])
         return try parseContainers(output.checked(command: "docker ps"))
     }
 
@@ -469,14 +472,24 @@ enum DockerRunner {
     }
 
     static func logs(id: String, tailLines: Int) async throws -> String {
-        let output = try await ToolRunner.run(docker, arguments: [
-            "logs",
-            "--tail",
-            String(tailLines),
-            "--timestamps",
-            id
-        ], mergeOutput: true)
+        let output = try await ToolRunner.run(docker, arguments: logArguments(id: id, tailLines: tailLines), mergeOutput: true)
         return try output.checked(command: "docker logs")
+    }
+
+    static func followLogs(id: String, tailLines: Int, receive: @MainActor (Data) -> Void) async throws {
+        try Task.checkCancellation()
+        var execution = CommandExecution(
+            executable: docker,
+            arguments: logArguments(id: id, tailLines: tailLines, follow: true),
+            mergeOutput: true
+        )
+        let (reader, _) = try execution.launch()
+        let output = try await execution.streamMergedOutput(from: reader, receive: receive)
+        _ = try output.checked(command: "docker logs")
+    }
+
+    private static func logArguments(id: String, tailLines: Int, follow: Bool = false) -> [String] {
+        ["logs", "--tail", String(tailLines), "--timestamps"] + (follow ? ["--follow", id] : [id])
     }
 
     static func sendStop(id: String) async throws {
@@ -639,7 +652,7 @@ struct ContentView: View {
         } message: {
             Text(store.actionError ?? "")
         }
-        .task(id: store.mode) {
+        .task(id: RefreshSource(mode: store.mode)) {
             await PollingLoop.run(every: .seconds(4)) { await store.refreshActive() }
         }
     }
@@ -1341,7 +1354,7 @@ struct ContainerInspectionView: View {
                 } else if let error = inspection.detailError {
                     ContentUnavailableView("Details Unavailable", systemImage: "exclamationmark.triangle", description: Text(error))
                 }
-                LogsSection(inspection: inspection)
+                LogsSection(inspection: inspection, containerState: container.state)
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1641,14 +1654,16 @@ struct EmptySectionText: View {
 
 struct LogsSection: View {
     @ObservedObject var inspection: ContainerInspection
+    let containerState: String
 
     var body: some View {
+        let followRequest = inspection.logFollowRequest(containerState: containerState)
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Logs")
                         .font(.headline)
-                    Text(inspection.followLogs ? "Refreshing every 2 seconds" : "Follow is off")
+                    Text(inspection.followLogs ? "Following logs" : "Follow is off")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1692,11 +1707,12 @@ struct LogsSection: View {
             .font(.caption)
             .foregroundStyle(.secondary)
         }
-        .task(id: inspection.followingState) {
-            guard inspection.followLogs else { return }
-            await PollingLoop.run(every: .seconds(2)) { await inspection.refreshLogs() }
+        .task(id: followRequest) {
+            if let followRequest { await inspection.follow(followRequest) }
         }
-        .task(id: inspection.tailLines) { await inspection.refreshLogs() }
+        .task(id: inspection.tailLines) {
+            if !inspection.followLogs { await inspection.refreshLogs() }
+        }
     }
 }
 

@@ -15,13 +15,13 @@ listening on TCP ports.
 - Shows each project's services and published endpoints in one cockpit view.
 - Remembers a user-selected app endpoint per project for one-click browser access.
 - Loads a bounded 100-line log tail only when a project's service is expanded.
-- Refreshes the active list every 4 seconds while the window is open; Running and All filter the same container snapshot.
+- Refreshes the active data source every 4 seconds while the window is open. Projects, Containers, Running, and All share the same container snapshot.
 - Provides a menu-bar shortcut to reopen the single app window.
 - Shows container name, image, state, status, creation age, ports, and Compose labels.
 - Displays richer metadata from `docker inspect` when you select a container.
 - Shows bounded logs with `docker logs --tail <N> --timestamps`.
-- Keeps log following off by default; when enabled, the selected container's log
-  tail refreshes every 2 seconds.
+- Keeps log following off by default. When enabled, new output streams into the
+  selected container's bounded log tail.
 - Offers “Open as HTTP” for a chosen TCP binding or listener; the app does not infer its protocol.
 - Opens a new Ghostty shell at a selected Compose container's reported host working directory.
 - Stops only the selected container with `docker stop <container-id>` and verifies the stopped state.
@@ -156,14 +156,14 @@ mutable flags.
 
 | ID | Workflow | Model and current transitions |
 | --- | --- | --- |
-| M01 | List polling | `PollingLoop`: refreshing → waiting 4 seconds → refreshing; task cancellation stops the loop. |
+| M01 | List polling | `PollingLoop`: refreshing → waiting 4 seconds → refreshing. The task is keyed by data source, so Projects and Containers share its cadence. |
 | M02 | Shared refresh | `ActiveRefreshState`: idle → scheduled(task) → refreshing(source, task) → idle. Concurrent requests await that task; a different active data source queues the next pass. |
 | M03 | Container inventory | `LoadState<[ContainerSummary]>`: settled → loading(previous outcome) → settled(value/error). Projects and Containers share this inventory. |
 | M04 | Listener inventory | `LoadState<[LsofListener]>`, independent of the pressure measurement. |
 | M05 | Socket pressure | `LoadState<SocketPressure>`, loaded after listeners during a Ports refresh. |
 | M06 | Container details | `DetailRefreshState`: idle → loading → idle, or loading → reloadPending → loading. Pending refreshes discard the superseded outcome. |
 | M07 | Log tail | `LogRefreshState`: idle → loading(tail) → idle. If the current tail differs at completion, discard the outcome and load the latest tail. Same-tail duplicate requests return immediately. |
-| M08 | Log following | `LogFollowingState`: off ↔ following. Each following task uses `PollingLoop` with a 2-second wait after refresh completion. |
+| M08 | Log following | `LogFollowingState`: off ↔ following. One cancellable Docker stream maintains the selected tail. A tail change or manual refresh restarts it. A disconnected stream retries with bounded backoff while the container is active. |
 | M09 | Project log disclosure | `LogDisclosureState`: collapsed ↔ expanded. Every expansion requests a bounded 100-line tail. |
 | M10 | Stop container | `ContainerStopState`: idle → waitingForRefresh → stopping → verifying → reloading → idle. Command/verification errors present the action alert and release the stop gate. |
 | M11 | Open shell | `ShellLaunchState`: idle → opening(directory) → idle. Directory availability is derived; duplicate launches are rejected while opening. Both headers use this model. |
@@ -182,8 +182,8 @@ Behavioral details preserved by these transitions:
 - The refresh indicator belongs to `refreshActive`; the stop workflow's final
   inventory reload does not turn it on. Failure of that reload is a list error,
   separate from a failed stop or failed verification.
-- Cancelling a polling/view task does not terminate a detached subprocess. No
-  timeout or new subprocess cancellation policy is introduced.
+- A log-follow task terminates and reaps its Docker subprocess on cancellation.
+  Bounded commands finish and drain their output after their caller is cancelled.
 - Endpoint preference keys and their JSON persistence format remain compatible.
   A missing saved binding keeps its key, can fall back to a sole eligible endpoint,
   and resolves again if the saved binding returns.

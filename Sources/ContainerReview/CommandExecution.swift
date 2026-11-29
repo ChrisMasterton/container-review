@@ -1,6 +1,5 @@
 import Foundation
 
-/// Confined to ToolRunner's detached task. Cancellation deliberately does not terminate the process.
 struct CommandExecution {
     enum State {
         case prepared(Process, stdout: Pipe, stderr: Pipe?)
@@ -44,6 +43,32 @@ struct CommandExecution {
         }
         process.waitUntilExit()
         state = .exited(process.terminationStatus)
+    }
+
+    /// Only long-lived log following terminates its subprocess on cancellation.
+    func streamMergedOutput(from reader: FileHandle, receive: @MainActor (Data) -> Void) async throws -> CommandOutput {
+        guard case let .running(process) = state else {
+            preconditionFailure("Only a running command can stream output.")
+        }
+        return try await withTaskCancellationHandler {
+            var diagnostic = Data()
+            while !Task.isCancelled {
+                let chunk = await Task.detached { reader.availableData }.value
+                guard !chunk.isEmpty, !Task.isCancelled else { break }
+                diagnostic.append(chunk)
+                if diagnostic.count > 4096 { diagnostic = Data(diagnostic.suffix(4096)) }
+                await receive(chunk)
+            }
+            await Task.detached { process.waitUntilExit() }.value
+            try Task.checkCancellation()
+            return CommandOutput(
+                stdout: String(decoding: diagnostic, as: UTF8.self),
+                stderr: "",
+                exitStatus: process.terminationStatus
+            )
+        } onCancel: {
+            if process.isRunning { process.terminate() }
+        }
     }
 
     mutating func complete(stdout: Data, stderr: Data) -> CommandOutput {

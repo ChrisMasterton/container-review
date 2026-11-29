@@ -53,10 +53,18 @@ enum ShellLaunchState: Equatable {
 
 enum LogFollowingState: Hashable {
     case off
-    case following
+    case following(UUID)
 
-    var isEnabled: Bool { self == .following }
-    mutating func setEnabled(_ enabled: Bool) { self = enabled ? .following : .off }
+    var isEnabled: Bool { self != .off }
+
+    mutating func setEnabled(_ enabled: Bool) {
+        guard enabled != isEnabled else { return }
+        self = enabled ? .following(UUID()) : .off
+    }
+
+    mutating func restart() {
+        if isEnabled { self = .following(UUID()) }
+    }
 }
 
 enum LogDisclosureState: Hashable {
