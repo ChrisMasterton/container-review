@@ -408,3 +408,41 @@ private func stateMachineDetail(_ id: String, running: Bool) -> ContainerDetail 
 private func stateMachineError(_ message: String) -> CommandError {
     .commandFailed(command: "test", detail: message)
 }
+
+@Test(arguments: [true, false]) @MainActor
+func timedOutStopRechecksDockerAndRefreshesWithoutRetrying(verified: Bool) async throws {
+    let target = try stateMachineContainer("target")
+    var commands = 0
+    var inspections = 0
+    var loads = 0
+    let store = ContainerStore(loadContainers: {
+        loads += 1
+        if loads == 1 { return [target] }
+        return [try stateMachineContainer("target", state: verified ? "exited" : "running")]
+    }, sendStop: { id in
+        #expect(id == "target")
+        commands += 1
+        throw CommandError.timedOut(command: "docker stop")
+    }, verifyStopped: { id in
+        inspections += 1
+        #expect(id == "target")
+        if !verified { throw stateMachineError("Still running") }
+        return stateMachineDetail(id, running: false)
+    })
+    await store.refreshActive()
+    store.selectedContainerID = target.id
+    await store.stop(target)
+    #expect(commands == 1)
+    #expect(inspections == 1)
+    #expect(loads == 2)
+    #expect(!store.isStopping)
+    #expect(store.selectedContainer?.isRunning == !verified)
+    if verified {
+        #expect(store.actionError == nil)
+        #expect(store.scope == .all)
+    } else {
+        #expect(store.actionError?.contains("timed out") == true)
+        #expect(store.actionError?.contains("Still running") == true)
+        #expect(store.scope == .running)
+    }
+}

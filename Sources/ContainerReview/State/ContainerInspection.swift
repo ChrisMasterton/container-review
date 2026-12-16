@@ -51,13 +51,6 @@ final class ContainerInspection: ObservableObject {
         self.streamLogs = streamLogs
     }
 
-    var workingDirectory: URL? {
-        guard let path = WorkingDirectoryPath.normalized(from: detail?.workingDirectory) else { return nil }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else { return nil }
-        return URL(fileURLWithPath: path, isDirectory: true)
-    }
-
     func refreshDetails() async {
         guard detailState.request() else { return }
         while detailState.isLoading {
@@ -96,7 +89,7 @@ final class ContainerInspection: ObservableObject {
         return LogFollowRequest(
             revision: revision,
             tailLines: tailLines,
-            canStream: ["running", "paused", "restarting"].contains(containerState)
+            canStream: ContainerRuntime(containerState).canStreamLogs
         )
     }
 
@@ -139,15 +132,26 @@ final class ContainerInspection: ObservableObject {
         while isCurrent(request) {
             let started = ContinuousClock.now
             var tail = LogTail(limit: request.tailLines)
+            var pending: Task<Void, Never>?
+            defer { pending?.cancel() }
             if logsError != nil { logsState = .idle(.unloaded) }
             do {
                 try await streamLogs(id, request.tailLines) { chunk in
                     guard self.isCurrent(request) else { return }
                     tail.append(chunk)
-                    self.logsState = .idle(.value(tail.text))
+                    // A trailing update also publishes the last chunk of a quiet stream.
+                    guard pending == nil else { return }
+                    pending = Task {
+                        try? await Task.sleep(for: .milliseconds(100))
+                        guard self.isCurrent(request) else { return }
+                        self.logsState = .idle(.value(tail.text))
+                        pending = nil
+                    }
                 }
-                if isCurrent(request), tail.isEmpty { logsState = .idle(.value("")) }
+                pending?.cancel()
+                if isCurrent(request) { logsState = .idle(.value(tail.text)) }
             } catch {
+                pending?.cancel()
                 if isCurrent(request) { logsState = .idle(.failure(error.localizedDescription)) }
             }
             guard isCurrent(request) else { return }

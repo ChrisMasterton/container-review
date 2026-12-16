@@ -5,18 +5,18 @@ import Foundation
 @MainActor
 final class ContainerStore: ObservableObject {
     @Published var mode: ReviewMode = .projects
-    @Published private(set) var projectSelection: SelectionState<String> = .none
+    @Published var selectedProjectID: String?
     @Published var projectQuery = ""
     @Published private var endpointPreferences: ProjectEndpointPreferences
-    @Published private(set) var containerState: LoadState<[ContainerSummary]> = .settled(.unloaded)
-    @Published private(set) var containerSelection: SelectionState<String> = .none
+    @Published private(set) var containerState: LoadState<ContainerInventory> = .settled(.unloaded)
+    @Published var selectedContainerID: String?
     @Published private(set) var portState: LoadState<[LsofListener]> = .settled(.unloaded)
-    @Published private(set) var portSelection: SelectionState<String> = .none
+    @Published var selectedPortID: String?
     @Published private(set) var socketPressureState: LoadState<SocketPressure> = .settled(.unloaded)
     @Published private(set) var uptime = ProcessInfo.processInfo.systemUptime
     @Published private(set) var refreshState: ActiveRefreshState = .idle
     @Published private(set) var stopState: ContainerStopState = .idle
-    @Published private(set) var actionAlert: ActionAlertState = .dismissed
+    @Published private(set) var actionError: String?
     @Published var sortOrder: ContainerSortOrder = .project
     @Published var scope: ContainerScope = .running {
         didSet { reconcileContainerSelection() }
@@ -49,7 +49,8 @@ final class ContainerStore: ObservableObject {
         endpointPreferences = ProjectEndpointPreferences(savedData: defaults.data(forKey: Self.preferredProjectEndpointKeysKey))
     }
 
-    private var allContainers: [ContainerSummary] { containerState.snapshot.value ?? [] }
+    private var inventory: ContainerInventory? { containerState.snapshot.value }
+    private var allContainers: [ContainerSummary] { inventory?.containers ?? [] }
     var portListeners: [LsofListener] { portState.snapshot.value ?? [] }
     var socketPressure: SocketPressure? { socketPressureState.snapshot.value }
     var containerError: String? { containerState.snapshot.error }
@@ -57,34 +58,17 @@ final class ContainerStore: ObservableObject {
     var socketPressureError: String? { socketPressureState.snapshot.error }
     var isRefreshing: Bool { refreshState.isRefreshing }
     var isStopping: Bool { stopState.isStopping }
-    var actionError: String? { actionAlert.message }
     var preferredProjectEndpointKeys: [String: String] { endpointPreferences.keys }
 
-    // Writable projections keep SwiftUI's existing optional-ID bindings on one state owner.
-    var selectedProjectID: String? {
-        get { projectSelection.id }
-        set { projectSelection.select(newValue) }
-    }
-
-    var selectedContainerID: String? {
-        get { containerSelection.id }
-        set { containerSelection.select(newValue) }
-    }
-
-    var selectedPortID: String? {
-        get { portSelection.id }
-        set { portSelection.select(newValue) }
-    }
-
-    func reportActionError(_ error: any Error) { actionAlert.present(error.localizedDescription) }
-    func dismissActionError() { actionAlert.dismiss() }
+    func reportActionError(_ error: any Error) { actionError = error.localizedDescription }
+    func dismissActionError() { actionError = nil }
 
     var projects: [ComposeProjectSnapshot] {
-        ComposeProjectGrouping.group(allContainers.map(\.projectSnapshot))
+        inventory?.projects ?? []
     }
 
     var selectedProject: ComposeProjectSnapshot? {
-        projects.first { $0.id == selectedProjectID }
+        selectedProjectID.flatMap { inventory?.projectsByID[$0] }
     }
 
     var filteredProjects: [ComposeProjectSnapshot] {
@@ -116,11 +100,14 @@ final class ContainerStore: ObservableObject {
     }
 
     var containers: [ContainerSummary] {
-        sorted(scope == .all ? allContainers : allContainers.filter(\.isRunning))
+        let sorted = inventory?.sortedContainers[sortOrder] ?? []
+        return scope == .all ? sorted : sorted.filter(\.isRunning)
     }
 
     var selectedContainer: ContainerSummary? {
-        containers.first { $0.id == selectedContainerID }
+        guard let selectedContainerID, let container = inventory?.containersByID[selectedContainerID],
+              scope == .all || container.isRunning else { return nil }
+        return container
     }
 
     var selectedPort: LsofListener? {
@@ -251,9 +238,24 @@ final class ContainerStore: ObservableObject {
         await refreshState.task?.value
         stopState.refreshFinished()
         do {
-            try await sendStop(container.id)
-            stopState.commandSucceeded()
-            _ = try await verifyStopped(container.id)
+            var timedOut = false
+            do {
+                try await sendStop(container.id)
+            } catch CommandError.timedOut {
+                // The daemon may have accepted the stop before the CLI timed out.
+                timedOut = true
+            }
+            stopState.beginVerification()
+            do {
+                _ = try await verifyStopped(container.id)
+            } catch {
+                if timedOut {
+                    actionError = "Stop timed out. Docker may still be stopping the container. " + error.localizedDescription
+                    await reloadContainers()
+                    return
+                }
+                throw error
+            }
             stopState.verificationSucceeded()
             if selectedContainerID == container.id { scope = .all }
             await reloadContainers()
@@ -266,12 +268,13 @@ final class ContainerStore: ObservableObject {
         guard containerState.begin() else { return }
         do {
             let containers = try await loadContainers()
-            containerState.complete(.success(containers))
+            let snapshot = await Task.detached { ContainerInventory(containers) }.value
+            containerState.complete(.success(snapshot))
         } catch {
             containerState.complete(.failure(error))
         }
         reconcileContainerSelection()
-        projectSelection.reconcile(with: projects.map(\.id))
+        if selectedProjectID != nil, selectedProject == nil { selectedProjectID = nil }
     }
 
     private func reloadPortListeners() async {
@@ -284,7 +287,7 @@ final class ContainerStore: ObservableObject {
         } catch {
             portState.complete(.failure(error))
         }
-        portSelection.reconcile(with: portListeners.map(\.id))
+        if selectedPortID != nil, selectedPort == nil { selectedPortID = nil }
     }
 
     private func reloadSocketPressure() async {
@@ -298,30 +301,6 @@ final class ContainerStore: ObservableObject {
     }
 
     private func reconcileContainerSelection() {
-        containerSelection.reconcile(with: containers.map(\.id))
-    }
-
-    private func sorted(_ values: [ContainerSummary]) -> [ContainerSummary] {
-        values.sorted { lhs, rhs in
-            switch sortOrder {
-            case .name:
-                compare(lhs.displayName, rhs.displayName)
-            case .project:
-                compare(lhs.projectServiceText, rhs.projectServiceText) || (
-                    lhs.projectServiceText == rhs.projectServiceText &&
-                    compare(lhs.displayName, rhs.displayName)
-                )
-            case .image:
-                compare(lhs.image, rhs.image) || (
-                    lhs.image == rhs.image &&
-                    compare(lhs.displayName, rhs.displayName)
-                )
-            }
-        }
-    }
-
-    private func compare(_ lhs: String, _ rhs: String) -> Bool {
-        lhs.localizedStandardCompare(rhs) == .orderedAscending
+        if selectedContainerID != nil, selectedContainer == nil { selectedContainerID = nil }
     }
 }
-

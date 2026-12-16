@@ -1,5 +1,16 @@
 import Foundation
 
+public enum ContainerRuntime: String, Sendable {
+    case running, paused, restarting, exited, other
+
+    public init(_ state: String) {
+        self = Self(rawValue: state.lowercased()) ?? .other
+    }
+
+    public var isRunning: Bool { self == .running }
+    public var canStreamLogs: Bool { isRunning || self == .paused || self == .restarting }
+}
+
 /// Docker owns the lifecycle. These states classify each new snapshot without inventing transitions.
 public enum ContainerHealthState: Equatable, Sendable {
     case unspecified
@@ -25,8 +36,9 @@ public enum ContainerIndicatorState: Equatable, Sendable {
         case .unhealthy: self = .unhealthy
         case .healthy: self = .healthy
         case .unspecified:
-            if state == "running" { self = .running }
-            else if state.localizedCaseInsensitiveContains("exited") { self = .exited }
+            let runtime = ContainerRuntime(state)
+            if runtime.isRunning { self = .running }
+            else if runtime == .exited { self = .exited }
             else { self = .other }
         }
     }

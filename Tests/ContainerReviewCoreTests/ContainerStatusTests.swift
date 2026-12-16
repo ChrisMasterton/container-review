@@ -25,3 +25,14 @@ import Testing
     #expect(ContainerIndicatorState(state: "exited", status: "Healthy") == .healthy)
     #expect(ContainerIndicatorState(state: "paused", status: "Paused") == .other)
 }
+
+@Test func runtimeClassificationIsExactAndDistinguishesStreamableStates() {
+    #expect(ContainerRuntime("Running").isRunning)
+    #expect(!ContainerRuntime("not running").isRunning)
+    #expect(ContainerIndicatorState(state: "Running", status: "Up") == .running)
+    for state in ["paused", "restarting"] {
+        #expect(!ContainerRuntime(state).isRunning)
+        #expect(ContainerRuntime(state).canStreamLogs)
+    }
+    #expect(!ContainerRuntime("exited").canStreamLogs)
+}

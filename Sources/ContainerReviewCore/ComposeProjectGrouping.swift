@@ -36,7 +36,7 @@ public struct ProjectContainerSnapshot: Equatable, Sendable {
     }
 
     public var isRunning: Bool {
-        state.localizedCaseInsensitiveContains("running")
+        ContainerRuntime(state).isRunning
     }
 
     public var isHealthy: Bool {
@@ -64,6 +64,18 @@ public struct ComposeProjectEndpoint: Identifiable, Equatable, Sendable {
 
     public var preferenceKey: String {
         preferenceKey(host: displayHost)
+    }
+
+    public var exactPreferenceKey: String {
+        "v2|\(hostPort)|\(preferenceKey)"
+    }
+
+    public static func stablePreferenceKey(from key: String) -> String {
+        let components = key.split(separator: "|", maxSplits: 2)
+        guard components.count == 3, components[0] == "v2",
+              let port = Int(components[1]), (1...65535).contains(port),
+              components[2].filter({ $0 == "|" }).count == 3 else { return key }
+        return String(components[2])
     }
 
     // Earlier versions collapsed explicit loopback addresses into localhost when saving a choice.
@@ -107,7 +119,20 @@ public struct ComposeProjectSnapshot: Identifiable, Equatable, Sendable {
     public var healthyCount: Int { containers.filter(\.isHealthy).count }
     public var unhealthyCount: Int { containers.filter(\.isUnhealthy).count }
 
-    public var endpoints: [ComposeProjectEndpoint] {
+    public let endpoints: [ComposeProjectEndpoint]
+    public let endpointsByContainer: [String: [ComposeProjectEndpoint]]
+
+    init(id: String, name: String, workingDirectory: String?, containers: [ProjectContainerSnapshot], isStandalone: Bool) {
+        self.id = id
+        self.name = name
+        self.workingDirectory = workingDirectory
+        self.containers = containers
+        self.isStandalone = isStandalone
+        endpoints = Self.makeEndpoints(containers)
+        endpointsByContainer = Dictionary(grouping: endpoints, by: \.containerID)
+    }
+
+    private static func makeEndpoints(_ containers: [ProjectContainerSnapshot]) -> [ComposeProjectEndpoint] {
         var seenBindings: Set<String> = []
         return containers.flatMap { container in
             container.publishedPorts.compactMap { port in

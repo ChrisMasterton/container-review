@@ -124,3 +124,43 @@ func previouslySavedLoopbackChoiceIsPreservedWhenUnambiguous(host: String) throw
     #expect(reopened.preferredEndpoint(for: restored)?.hostPort == 9081)
     #expect(reopened.preferredEndpoint(for: restored)?.containerID == "replacement")
 }
+
+@Test func duplicateServiceBindingsPreserveExactChoiceAndRefuseAmbiguousFallback() throws {
+    func project(_ ports: [Int]) throws -> ComposeProjectSnapshot {
+        try #require(ComposeProjectGrouping.group([
+            ProjectContainerSnapshot(
+                containerID: "web", containerName: "web", projectName: "app", serviceName: "web",
+                workingDirectory: nil, state: "running", status: "Up",
+                publishedPorts: ports.map {
+                    DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: $0, containerPort: 80, transportProtocol: "tcp")
+                }
+            )
+        ]).first)
+    }
+    let original = try project([8080, 8081])
+    let oldData = try JSONEncoder().encode([original.id: "web|127.0.0.1|80|tcp"])
+    var preferences = ProjectEndpointPreferences(savedData: oldData)
+    #expect(preferences.resolve(original).endpoint == nil)
+    let accepted = preferences.choose(original.endpoints[1], for: original)
+    #expect(accepted)
+    let restored = ProjectEndpointPreferences(savedData: preferences.savedData)
+    #expect(restored.resolve(original).endpoint?.hostPort == 8081)
+    let ambiguous = try project([9080, 9081])
+    #expect(restored.resolve(ambiguous).endpoint == nil)
+    let unique = try project([9081])
+    #expect(restored.resolve(unique).endpoint?.hostPort == 9081)
+}
+
+@Test func malformedPreferenceCannotChooseBetweenServices() throws {
+    let project = try #require(ComposeProjectGrouping.group([
+        ProjectContainerSnapshot(containerID: "a", containerName: "web", projectName: "app", serviceName: "web",
+            workingDirectory: nil, state: "running", status: "Up",
+            publishedPorts: [80, 81].map {
+                DockerPublishedPort(hostAddress: "127.0.0.1", hostPort: 8000 + $0, containerPort: $0, transportProtocol: "tcp")
+            })
+    ]).first)
+    for key in ["v2|oops|web|127.0.0.1|80|tcp", "v2|0|web|127.0.0.1|80|tcp"] {
+        let prefs = ProjectEndpointPreferences(savedData: try JSONEncoder().encode([project.id: key]))
+        #expect(prefs.resolve(project).endpoint == nil)
+    }
+}

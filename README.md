@@ -21,7 +21,9 @@ listening on TCP ports.
 - Displays richer metadata from `docker inspect` when you select a container.
 - Shows bounded logs with `docker logs --tail <N> --timestamps`.
 - Keeps log following off by default. When enabled, new output streams into the
-  selected container's bounded log tail.
+  selected container's bounded log tail. Snapshots and streams retain at most
+  1 MiB of log data and 64 KiB per line. A marker indicates size truncation.
+  Follow batches screen updates at 100 ms intervals.
 - Offers “Open as HTTP” for a chosen TCP binding or listener; the app does not infer its protocol.
 - Opens a new Ghostty shell at a selected Compose container's reported host working directory.
 - Stops only the selected container with `docker stop <container-id>` and verifies the stopped state.
@@ -117,8 +119,10 @@ port number does not establish which container owns a listener. To stop a
 container, select it in the Containers view.
 
 The destructive action in the UI is scoped to the target container: stopping a
-container calls `docker stop` with that container's ID and then verifies the
-post-stop state with `docker inspect`.
+container reads its shutdown grace period with `docker inspect`, calls
+`docker stop` with that container's ID, and verifies the result with another inspection.
+If the stop command times out, the app checks Docker and refreshes inventory
+without sending a second stop. Docker may still be shutting the container down.
 
 ## Development
 
@@ -146,30 +150,41 @@ logs, and actions bound to that ID; list selection must never retarget an
 in-flight command. Command failures and malformed Docker records must remain
 visible errors, not empty successful results.
 
-### Explicit State Models
+### Architecture
+
+- `ContainerReviewCore` contains grouping, port parsing, runtime and health
+  classification, pressure calculations and other deterministic rules.
+- `ContainerReview/Services` owns subprocesses and Docker, macOS and Ghostty
+  adapters. The list template requests Compose labels individually as JSON.
+- `Models/ContainerInventory.swift` builds an immutable snapshot off the main
+  actor once per successful list request. Both views use its project groups,
+  endpoint indexes, container sort orders and ID lookups.
+- `State` coordinates requests and selections. `App`, `Features` and `Shared`
+  contain navigation, feature views and reusable components.
+
+### State models
 
 `ContainerStore.swift` owns the inventory, selections, refresh/stop coordination,
 alerts, and saved endpoint preferences. `ContainerInspection.swift` owns details,
-logs, and following for one immutable container ID. Their optional values and
-boolean UI properties are projections of the state models, rather than additional
-mutable flags.
+logs, and following for one immutable container ID. Selections and alert messages use optional values. Workflows with
+overlapping requests have explicit transition rules.
 
 | ID | Workflow | Model and current transitions |
 | --- | --- | --- |
 | M01 | List polling | `PollingLoop`: refreshing → waiting 4 seconds → refreshing. The task is keyed by data source, so Projects and Containers share its cadence. |
 | M02 | Shared refresh | `ActiveRefreshState`: idle → scheduled(task) → refreshing(source, task) → idle. Concurrent requests await that task; a different active data source queues the next pass. |
-| M03 | Container inventory | `LoadState<[ContainerSummary]>`: settled → loading(previous outcome) → settled(value/error). Projects and Containers share this inventory. |
+| M03 | Container inventory | `LoadState<ContainerInventory>`: settled → loading(previous outcome) → settled(value/error). Projects and Containers share this inventory. |
 | M04 | Listener inventory | `LoadState<[LsofListener]>`, independent of the pressure measurement. |
 | M05 | Socket pressure | `LoadState<SocketPressure>`, loaded after listeners during a Ports refresh. |
 | M06 | Container details | `DetailRefreshState`: idle → loading → idle, or loading → reloadPending → loading. Pending refreshes discard the superseded outcome. |
 | M07 | Log tail | `LogRefreshState`: idle → loading(tail) → idle. If the current tail differs at completion, discard the outcome and load the latest tail. Same-tail duplicate requests return immediately. |
 | M08 | Log following | `LogFollowingState`: off ↔ following. One cancellable Docker stream maintains the selected tail. A tail change or manual refresh restarts it. A disconnected stream retries with bounded backoff while the container is active. |
-| M09 | Project log disclosure | `LogDisclosureState`: collapsed ↔ expanded. Every expansion requests a bounded 100-line tail. |
+| M09 | Project log disclosure | A local Boolean tracks expansion. Every expansion requests a bounded 100-line tail. |
 | M10 | Stop container | `ContainerStopState`: idle → waitingForRefresh → stopping → verifying → reloading → idle. Command/verification errors present the action alert and release the stop gate. |
 | M11 | Open shell | `ShellLaunchState`: idle → opening(directory) → idle. Directory availability is derived; duplicate launches are rejected while opening. Both headers use this model. |
-| M12 | Action alert | `ActionAlertState`: dismissed → presented(message) → dismissed. A later failure replaces the message. |
-| M13 | Command execution | `CommandExecution`: prepared → running → exited → completed, with a separate launchFailed outcome. Output streams drain concurrently before completion. |
-| M14–M16 | Project/container/listener selection | Separate `SelectionState<String>` instances: none ↔ selected(id). Snapshot reconciliation clears missing IDs; container scope also reconciles container selection. Search does not reconcile selection. |
+| M12 | Action alert | An optional message is cleared on dismissal. A later failure replaces the message. |
+| M13 | Command execution | `CommandExecution`: prepared → running → exited → completed, with a separate launchFailed outcome. One worker drains both pipes before completion. A deadline ends a stuck command. |
+| M14–M16 | Project/container/listener selection | Each list has an optional selected ID. Snapshot reconciliation clears missing IDs; container scope also reconciles container selection. Search does not reconcile selection. |
 | M17 | Saved app endpoint | `ProjectEndpointPreferences` handles choice and persistence. `ProjectEndpointResolution` derives unavailable, needsChoice, or resolved(saved/legacy/automatic) from the current project snapshot. |
 
 Behavioral details preserved by these transitions:
@@ -183,10 +198,15 @@ Behavioral details preserved by these transitions:
   inventory reload does not turn it on. Failure of that reload is a list error,
   separate from a failed stop or failed verification.
 - A log-follow task terminates and reaps its Docker subprocess on cancellation.
-  Bounded commands finish and drain their output after their caller is cancelled.
-- Endpoint preference keys and their JSON persistence format remain compatible.
-  A missing saved binding keeps its key, can fall back to a sole eligible endpoint,
-  and resolves again if the saved binding returns.
+  Other commands finish even after caller cancellation, subject to a 15 second
+  deadline (60 seconds for Ghostty automation). Stop allows 45 seconds or the
+  configured grace period plus 15 seconds, whichever is greater, up to 5 minutes.
+  An unspecified or infinite grace period uses the 45 second client deadline.
+- Endpoint preferences retain the JSON dictionary format. New choices store
+  the host port alongside the stable service binding. Exact matches win, then
+  a unique stable binding can follow a changed port. Ambiguous choices require
+  a new selection. Earlier stable and loopback keys remain readable. A sole
+  eligible endpoint can be used without overwriting a missing saved choice.
 
 Presentation is derived through `ListPresentationState`, `SystemWarningState`,
 the core container/project status enums, and the uptime/pressure states. Docker

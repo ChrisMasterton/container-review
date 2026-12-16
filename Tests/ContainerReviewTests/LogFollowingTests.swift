@@ -56,3 +56,36 @@ private func waitForLogs(_ inspection: ContainerInspection, endingIn suffix: Str
     }
     try #require(inspection.logs.hasSuffix(suffix))
 }
+
+@Test func tailBoundsPartialLinesAndDropsOldLinesByByteBudget() {
+    var tail = LogTail(limit: 100, byteLimit: 12, lineByteLimit: 8)
+    tail.append(Data("first\nsecond\n".utf8))
+    #expect(tail.text.contains("truncated"))
+    #expect(!tail.text.contains("first"))
+    #expect(tail.text.hasSuffix("second\n"))
+    for _ in 0..<100 { tail.append(Data("0123456789".utf8)) }
+    #expect(tail.text.hasSuffix("23456789"))
+    #expect(tail.text.utf8.count < 60)
+    tail.append(Data("\nabc\n".utf8))
+    #expect(tail.text.hasSuffix("3456789\nabc\n"))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func followBatchesBurstsAndPublishesTheLastQuietChunk() async throws {
+    var burstFinished = false
+    let inspection = ContainerInspection(id: "web", tailLines: 2, streamLogs: { _, _, receive in
+        for line in 1...100 { receive(Data("line-\(line)\n".utf8)) }
+        burstFinished = true
+        try await Task.sleep(for: .seconds(10))
+    })
+    inspection.followLogs = true
+    let request = try #require(inspection.logFollowRequest(containerState: "running"))
+    let worker = Task { await inspection.follow(request) }
+    defer { worker.cancel() }
+    while !burstFinished { await Task.yield() }
+    #expect(inspection.logs.isEmpty)
+    try await waitForLogs(inspection, endingIn: "line-100\n")
+    #expect(inspection.logs == "line-99\nline-100\n")
+    inspection.followLogs = false
+    await worker.value
+}

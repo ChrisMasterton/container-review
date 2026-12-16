@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct CommandExecution {
@@ -10,8 +11,11 @@ struct CommandExecution {
     }
 
     private(set) var state: State
+    private let command: String
 
     init(executable: String, arguments: [String], mergeOutput: Bool) {
+        let tool = (executable as NSString).lastPathComponent
+        command = tool == "docker" ? "docker " + (arguments.first ?? "") : tool
         let process = Process()
         let isAbsolute = executable.hasPrefix("/")
         process.executableURL = URL(fileURLWithPath: isAbsolute ? executable : "/usr/bin/env")
@@ -37,12 +41,60 @@ struct CommandExecution {
         }
     }
 
-    mutating func waitForExit() {
-        guard case let .running(process) = state else {
-            preconditionFailure("Only a running command can be awaited.")
+    /// Drain both pipes on one worker. Polling also bounds the wait when the
+    /// process closes its pipes early or a descendant inherits a write end.
+    mutating func collect(timeout: Duration, logLines: Int?) throws -> CommandOutput {
+        let deadline = ContinuousClock.now + timeout
+        let readers = try launch()
+        guard case let .running(process) = state else { preconditionFailure() }
+        let handles = [readers.stdout, readers.stderr].compactMap { $0 }
+        defer {
+            for handle in handles { try? handle.close() }
+        }
+        var pipes = handles.map { pollfd(fd: $0.fileDescriptor, events: Int16(POLLIN), revents: 0) }
+        var stdout = Data()
+        var stderr = Data()
+        var tail = logLines.map { LogTail(limit: $0) }
+        var buffer = [UInt8](repeating: 0, count: 32 * 1024)
+        do {
+            while process.isRunning || pipes.contains(where: { $0.fd >= 0 }) {
+                if ContinuousClock.now >= deadline {
+                    throw CommandError.timedOut(command: command)
+                }
+                let count = nfds_t(pipes.count)
+                // Once the direct child has exited, drain queued bytes without
+                // waiting for unrelated descendants to close inherited pipes.
+                let exited = !process.isRunning
+                let ready = poll(&pipes, count, exited ? 0 : 25)
+                if exited && ready == 0 { break }
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                for index in pipes.indices where pipes[index].revents != 0 {
+                    let bytes = read(pipes[index].fd, &buffer, buffer.count)
+                    if bytes < 0 {
+                        if errno == EINTR || errno == EAGAIN { continue }
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    } else if bytes == 0 {
+                        pipes[index].fd = -1
+                    } else if index == 1 {
+                        stderr.append(buffer, count: bytes)
+                    } else if tail != nil {
+                        tail?.append(Data(buffer.prefix(bytes)))
+                    } else {
+                        stdout.append(buffer, count: bytes)
+                    }
+                }
+            }
+        } catch {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            process.waitUntilExit()
+            throw error
         }
         process.waitUntilExit()
         state = .exited(process.terminationStatus)
+        return complete(stdout: tail?.text ?? String(decoding: stdout, as: UTF8.self), stderr: stderr)
     }
 
     /// Only long-lived log following terminates its subprocess on cancellation.
@@ -71,12 +123,12 @@ struct CommandExecution {
         }
     }
 
-    mutating func complete(stdout: Data, stderr: Data) -> CommandOutput {
+    private mutating func complete(stdout: String, stderr: Data) -> CommandOutput {
         guard case let .exited(status) = state else {
             preconditionFailure("A command must exit and drain its streams before completing.")
         }
         let output = CommandOutput(
-            stdout: String(decoding: stdout, as: UTF8.self),
+            stdout: stdout,
             stderr: String(decoding: stderr, as: UTF8.self),
             exitStatus: status
         )

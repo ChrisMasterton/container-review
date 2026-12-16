@@ -1,38 +1,6 @@
 import ContainerReviewCore
 import Foundation
 
-enum SelectionState<ID: Hashable>: Equatable {
-    case none
-    case selected(ID)
-
-    var id: ID? {
-        guard case let .selected(id) = self else { return nil }
-        return id
-    }
-
-    mutating func select(_ id: ID?) {
-        self = id.map(Self.selected) ?? .none
-    }
-
-    mutating func reconcile(with availableIDs: some Sequence<ID>) {
-        guard let id, !availableIDs.contains(id) else { return }
-        self = .none
-    }
-}
-
-enum ActionAlertState: Equatable {
-    case dismissed
-    case presented(String)
-
-    var message: String? {
-        guard case let .presented(message) = self else { return nil }
-        return message
-    }
-
-    mutating func present(_ message: String) { self = .presented(message) }
-    mutating func dismiss() { self = .dismissed }
-}
-
 enum ShellLaunchState: Equatable {
     case idle
     case opening(directory: URL)
@@ -67,14 +35,6 @@ enum LogFollowingState: Hashable {
     }
 }
 
-enum LogDisclosureState: Hashable {
-    case collapsed
-    case expanded
-
-    var isExpanded: Bool { self == .expanded }
-    mutating func setExpanded(_ expanded: Bool) { self = expanded ? .expanded : .collapsed }
-}
-
 enum ProjectEndpointResolution {
     enum Origin { case saved, legacy, automatic }
 
@@ -98,12 +58,20 @@ struct ProjectEndpointPreferences {
     func resolve(_ project: ComposeProjectSnapshot) -> ProjectEndpointResolution {
         let endpoints = project.endpoints.filter { $0.browserURL != nil }
         if let key = keys[project.id] {
-            if let endpoint = endpoints.first(where: { $0.preferenceKey == key }) {
+            if let exact = endpoints.first(where: { $0.exactPreferenceKey == key }) {
+                return .resolved(exact, origin: .saved)
+            }
+            // New keys add a host port. Earlier keys only identified the service binding.
+            let stableKey = ComposeProjectEndpoint.stablePreferenceKey(from: key)
+            let matches = endpoints.filter { $0.preferenceKey == stableKey }
+            if matches.count == 1, let endpoint = matches.first {
                 return .resolved(endpoint, origin: .saved)
             }
-            let legacyMatches = endpoints.filter { $0.legacyPreferenceKey == key }
-            if legacyMatches.count == 1, let endpoint = legacyMatches.first {
-                return .resolved(endpoint, origin: .legacy)
+            if matches.isEmpty, stableKey == key {
+                let legacyMatches = endpoints.filter { $0.legacyPreferenceKey == key }
+                if legacyMatches.count == 1, let endpoint = legacyMatches.first {
+                    return .resolved(endpoint, origin: .legacy)
+                }
             }
         }
         if endpoints.count == 1, let endpoint = endpoints.first { return .resolved(endpoint, origin: .automatic) }
@@ -112,7 +80,7 @@ struct ProjectEndpointPreferences {
 
     mutating func choose(_ endpoint: ComposeProjectEndpoint, for project: ComposeProjectSnapshot) -> Bool {
         guard endpoint.browserURL != nil else { return false }
-        keys[project.id] = endpoint.preferenceKey
+        keys[project.id] = endpoint.exactPreferenceKey
         return true
     }
 

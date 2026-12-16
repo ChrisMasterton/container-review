@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/env bash \"$(git rev-parse --show-toplevel)/.codex/hooks/send-to-claude-tmux.sh\"",
+            "timeout": 90,
+            "statusMessage": "Queueing Claude tmux review"
+          }
+        ]
+      }
+    ]
+  }
+}

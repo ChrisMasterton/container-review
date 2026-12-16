@@ -73,7 +73,7 @@ enum ContainerStopState: Equatable {
         self = .stopping(containerID: id)
     }
 
-    mutating func commandSucceeded() {
+    mutating func beginVerification() {
         guard case let .stopping(id) = self else { return }
         self = .verifying(containerID: id)
     }
