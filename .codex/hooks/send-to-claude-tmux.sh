@@ -143,9 +143,39 @@ delivered_hash_file="$state_dir/last-delivered.sha256"
 
 result_is_ready_for() {
   local expected_hash="$1"
-  [[ -f "$result_file" ]] &&
-    grep -Fxq "Packet SHA256: $expected_hash" "$result_file" &&
-    grep -Fxq "Review complete: yes" "$result_file"
+  [[ -f "$result_file" ]] || return 1
+  # Strip paired Markdown wrappers only at field boundaries, never inside a digest.
+  python3 - "$result_file" "$expected_hash" <<'PYTHON'
+import re
+import sys
+
+
+def unwrap(text):
+    for marker in ("**", "`"):
+        if text.startswith(marker) and text.endswith(marker) and text.count(marker) == 2:
+            return text[len(marker):-len(marker)].strip()
+    return text
+
+
+fields = {"Packet SHA256": [], "Review complete": []}
+with open(sys.argv[1], encoding="utf-8-sig", errors="replace") as stream:
+    for line in stream:
+        line = unwrap(re.sub(r"^[-*+]\s+", "", line.strip()))
+        label, colon, value = line.partition(":")
+        if not colon:
+            continue
+        # A bold label may include the colon or end immediately before it.
+        if label.startswith("**") and not label.endswith("**") and value.startswith("**"):
+            label, value = label[2:], value[2:]
+        label = unwrap(label.strip())
+        if label in fields:
+            value = unwrap(value.strip())
+            if label == "Review complete" and value.endswith("."):
+                value = unwrap(value[:-1])
+            fields[label].append(value)
+
+sys.exit(0 if fields["Packet SHA256"] == [sys.argv[2]] and fields["Review complete"] == ["yes"] else 1)
+PYTHON
 }
 
 deliver_result_for() {
@@ -331,7 +361,7 @@ generated_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   printf 'Return only issues worth investigating: likely bugs, regressions, security risks, broken contracts, data loss, or missing tests for risky behavior.\n'
   printf 'Be concise. Include file paths when possible. If nothing stands out, say: No issues worth investigating.\n\n'
   printf 'Write your final answer to this markdown file: %s\n' "$result_file"
-  printf 'The markdown file must include these exact lines:\n'
+  printf 'Include each of these two lines exactly once in the markdown file. Do not repeat them in examples or quotations:\n'
   printf 'Packet SHA256: %s\n' "$packet_hash"
   printf 'Review complete: yes\n'
   printf 'Write the result file before replying in the tmux pane.\n\n'
